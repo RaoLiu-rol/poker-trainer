@@ -13,7 +13,7 @@
   const LS_AUTO = 'poker.autosave.v1';
   const LS_STATE = 'poker.state.v1';
   const LS_THEME = 'poker.theme.v1';
-  const APP_VER = 'v19 · 2026-10-29（翻后反制 + 紧手尊重 + 48 成就墙）';
+  const APP_VER = 'v32.1 · 2026-11-21（修：矮窗口牌面挤压）';
   // 任意字符串本地化（用于导出文件等非 DOM 文本）
   const TR = (s) => (window.I18N && I18N.tr ? I18N.tr(s) : s);
 
@@ -50,11 +50,48 @@
     showToast(next === 'light' ? '已切到浅色模式' : '已切到深色模式');
   });
 
-  /* ---------- 盲注（手动设置） ---------- */
-  const LS_BLINDS = 'poker.blinds.v1';
+  /* ---------- 盲注（手动设置，按模式分别记忆） ---------- */
+  // 两种模式各自的默认与历史选择互相独立：切到鱿鱼 → 用它自己的盲注；切回普通 → 回到以前那个。
+  const LS_BLINDS = 'poker.blinds.v1';            // 旧键（普通模式的默认值来源）
+  const LS_BLINDS_BY_MODE = 'poker.blindsByMode.v1';
   const BLIND_TIERS = [[2, 5], [5, 10], [10, 20], [25, 50], [50, 100]];
-  let blinds = { sb: 5, bb: 10 };
+  const DEFAULT_BLINDS = {
+    standard: { sb: 5, bb: 10 },                  // 普通模式沿用旧默认
+    squid: { sb: 50, bb: 100 }                    // 血战鱿鱼默认 50/100
+  };
+  const isTier = (v) => !!v && BLIND_TIERS.some((t) => t[0] === v.sb && t[1] === v.bb);
+  // 每个模式的盲注选择（持久化）
+  const blindsByMode = {
+    standard: { sb: 5, bb: 10 },
+    squid: { sb: 50, bb: 100 }
+  };
+  let blinds = { sb: 5, bb: 10 };                 // 当前生效的盲注
   let pendingBlinds = null;
+
+  // 统一的盲注落地：引擎换档 + 桌面筹码对齐（买入金额随盲注调整）
+  //  · 还没开过牌（handNo=0）→ 直接把座位筹码设成该档起始值
+  //  · 已经打过 → 按比例重算，保持有效深度（50/100 下不会只剩 10 大盲）
+  function commitBlinds(sb, bb) {
+    const prevBB = (P.limits && P.limits.bb) || bb;
+    if (!P.setBlinds(sb, bb)) return false;
+    blinds = { sb: sb, bb: bb };
+    const st = (P.startStack ? P.startStack() : P.START_STACK);
+    if (game && !game.busy) {
+      if (game.handNo === 0) {
+        game.players.forEach((p) => { p.stack = st; });
+        game.buyIn = st;
+        game.sessionNet = 0;
+        game.pot = 0;
+        // 筹码被直接改写成新起始值 → 周期基准也要同步，否则结算时每人凭空为正
+        if (typeof game.resyncCycleBaseline === 'function') game.resyncCycleBaseline();
+      } else if (prevBB !== bb && typeof game.rescaleForBlinds === 'function') {
+        game.rescaleForBlinds(prevBB, bb);
+      }
+    }
+    updateBlindLabel();
+    updateSquid();
+    return true;
+  }
 
   function updateBlindLabel() {
     const b = $('#btnBlinds');
@@ -62,26 +99,84 @@
   }
 
   function loadBlinds() {
+    // 1) 按模式读取各自的存档
     try {
-      const v = JSON.parse(localStorage.getItem(LS_BLINDS) || 'null');
-      if (v && BLIND_TIERS.some((t) => t[0] === v.sb && t[1] === v.bb)) {
-        blinds = { sb: v.sb, bb: v.bb };
+      const map = JSON.parse(localStorage.getItem(LS_BLINDS_BY_MODE) || 'null');
+      if (map && typeof map === 'object') {
+        ['standard', 'squid'].forEach((k) => {
+          if (isTier(map[k])) blindsByMode[k] = { sb: map[k].sb, bb: map[k].bb };
+        });
       }
     } catch (e) {}
-    P.setBlinds(blinds.sb, blinds.bb);
-    updateBlindLabel();
+    // 2) 兼容旧版：单键存档作为普通模式的偏好
+    try {
+      const v = JSON.parse(localStorage.getItem(LS_BLINDS) || 'null');
+      if (isTier(v)) blindsByMode.standard = { sb: v.sb, bb: v.bb };
+    } catch (e) {}
+    // 3) 默认值补齐
+    ['standard', 'squid'].forEach((k) => {
+      if (!isTier(blindsByMode[k])) blindsByMode[k] = Object.assign({}, DEFAULT_BLINDS[k]);
+    });
+    applyBlindsForMode(gameMode, /*silent*/ true);
+  }
+
+  /* ---------- 鱿鱼结算口径（默认 perSquid = 每条鱼各收一次） ---------- */
+  // v2: 默认口径由 perHolder 改为 perSquid，换键避免旧存档把新默认顶掉
+  const LS_SETTLE_MODE = 'poker.squidSettleMode.v2';
+  // 默认开启 = 每条鱿鱼都要付（单价 × 倍数 × 条数）
+  let squidSettleMode = 'perSquid';   // 'perSquid'（默认）| 'perHolder'
+
+  function loadSettleMode() {
+    let v = null;
+    try { v = localStorage.getItem(LS_SETTLE_MODE); } catch (e) {}
+    squidSettleMode = (v === 'perHolder') ? 'perHolder' : 'perSquid';
+    if (game && game.setSquidSettleMode) game.setSquidSettleMode(squidSettleMode);
+  }
+
+  function setSettleMode(m) {
+    squidSettleMode = (m === 'perHolder') ? 'perHolder' : 'perSquid';
+    try { localStorage.setItem(LS_SETTLE_MODE, squidSettleMode); } catch (e) {}
+    if (game && game.setSquidSettleMode) game.setSquidSettleMode(squidSettleMode);
+    updateSquid();
+  }
+
+  function settleModeLabel() {
+    return squidSettleMode === 'perSquid'
+      ? '默认：每条鱼都要付（单价 × 倍数 × 持有条数）'
+      : 'KPC 原版：单价 × 倍数，不乘条数';
+  }
+
+  // 把某个模式的盲注档案写入并立即生效
+  function applyBlindsForMode(mode, silent) {
+    const b = blindsByMode[mode] || DEFAULT_BLINDS[mode] || DEFAULT_BLINDS.standard;
+    pendingBlinds = null;
+    commitBlinds(b.sb, b.bb);
+    if (!silent) {
+      showToast((mode === 'squid' ? '🦑 血战鱿鱼' : '普通模式') + '盲注 ' + blinds.sb + '/' + blinds.bb,
+        2400);
+    }
+  }
+
+  function persistBlinds() {
+    try { localStorage.setItem(LS_BLINDS_BY_MODE, JSON.stringify(blindsByMode)); } catch (e) {}
+    // 旧键继续写普通模式，保持与老版本兼容
+    try { localStorage.setItem(LS_BLINDS, JSON.stringify(blindsByMode.standard)); } catch (e) {}
   }
 
   function chooseBlinds(sb, bb) {
     blinds = { sb: sb, bb: bb };
     pendingBlinds = { sb: sb, bb: bb };
-    try { localStorage.setItem(LS_BLINDS, JSON.stringify(blinds)); } catch (e) {}
+    // 记在「当前模式」名下：下次切回这个模式仍是它
+    blindsByMode[gameMode] = { sb: sb, bb: bb };
+    persistBlinds();
     updateBlindLabel();
-    hideOverlay();
+    updateSquid();
+    dismissSettingsOverlay();
     showToast('盲注已设为 ' + sb + '/' + bb + '，下一手生效');
   }
 
   function openBlinds() {
+    settingsReturn = currentScreenRestore();
     const rows = BLIND_TIERS.map((t) => {
       const sb = t[0], bb = t[1];
       const depth = Math.round(P.START_STACK / bb);
@@ -92,9 +187,464 @@
     showOverlay('盲注设置',
       '<div class="blindGrid">' + rows + '</div>' +
       '<div class="tip">只在你手动选择时生效：系统不会自动切换盲注，也不会反复提醒。</div>',
-      [{ label: '关闭', cls: 'ghost', onClick: hideOverlay }]);
+      [{ label: '关闭', cls: 'ghost', onClick: dismissSettingsOverlay }]);
     qa('.blindOpt').forEach((el) => {
       el.addEventListener('click', () => chooseBlinds(Number(el.dataset.sb), Number(el.dataset.bb)));
+    });
+  }
+
+  /* ---------- 游戏模式（标准德州 / 血战鱿鱼） ---------- */
+  // 只影响「机器人打法」与「牌桌外观」；规则、牌型、边池、权益计算全不动。
+  const LS_MODE = 'poker.mode.v1';
+  const MODES = (P.GAME_MODES && P.GAME_MODES.length)
+    ? P.GAME_MODES
+    : [{ key: 'standard', name: '标准德州', desc: '' }];
+  let gameMode = 'standard';
+  let pendingMode = null;
+
+  function modeInfo(key) {
+    for (let i = 0; i < MODES.length; i++) if (MODES[i].key === key) return MODES[i];
+    return MODES[0];
+  }
+
+  function loadMode() {
+    let v = null;
+    try { v = localStorage.getItem(LS_MODE); } catch (e) {}
+    gameMode = modeInfo(v).key;
+    game.gameMode = gameMode;
+    applyModeVisual();
+  }
+
+  // 鱿鱼尺寸只由「当前生效盲注」决定：盲注换档 → 体型跟着变
+  function squidBB() {
+    const b = pendingBlinds || blinds;
+    return b.bb;
+  }
+
+  // 鱿鱼的自然尺寸（宽 × 高比）：viewBox 120×150
+  const SQUID_RATIO = 150 / 120;
+  // 基准宽度 = 公共牌宽 × 1.5（手机 35px 牌 → 52px；桌面 50px 牌 → 75px），
+  // 保证「鱿鱼 : 牌面」的比例在各设备上一致，不会在大屏上显得很小。
+  const SQUID_W_PER_CARD = 1.5;
+  let SQUID_BASE_W = 52;
+  function measureSquidBase() {
+    // 优先量公共牌；没发牌时量座位上的牌背（牌桌一开始就有牌，宽度与公共牌同源）。
+    // 不能用 CSS 变量 --big-w：它是 calc() 表达式，parseFloat 会得到 NaN。
+    const pick = [
+      '#community .card',
+      '#table .seat .cards .card',
+      '#table .seat .cards .card.back'
+    ];
+    let cardW = 0;
+    for (let i = 0; i < pick.length && !(cardW > 0); i++) {
+      const c = document.querySelector(pick[i]);
+      if (c) cardW = c.getBoundingClientRect().width;
+    }
+    if (cardW > 0) SQUID_BASE_W = Math.max(46, Math.min(96, cardW * SQUID_W_PER_CARD));
+    return SQUID_BASE_W;
+  }
+  // 可用的竖直空间：从牌桌顶到公共牌顶，再扣掉顶部座位占的高度。
+  // 这样无论屏幕多小、盲注多大，鱿鱼都不会压到座位或公共牌 —— 超出就按空间封顶。
+  // 标签占位高度：字号 × 1.15（CSS 里 bottom:-1.15em）+ 与牌面的间隙。
+  // 单一来源：这个值既用于「鱿鱼的 bottom 锚点偏移」，也用于「可用空间封顶」。
+  function squidLabelH(sq) {
+    let h = 18;
+    const lab = sq && sq.querySelector('.squidLbl');
+    if (lab && typeof window !== 'undefined' && window.getComputedStyle) {
+      const fs = parseFloat(window.getComputedStyle(lab).fontSize);
+      if (fs > 0) h = fs * 1.15 + 8;
+    }
+    return h;
+  }
+
+  // 返回 { maxW, labelH }。
+  // maxW 只由「布局不变量」决定：牌桌顶 → 公共牌顶之间，扣掉标签占位。
+  // 它是本布局下的固定上限，因此「盲注越大 → 尺寸越大」不会被封顶破坏（单调）。
+  // 顶部座位即使被穿过也不遮挡：鱿鱼图层 z-index 1 在座位 3 之下。
+  function squidFit() {
+    measureSquidBase();
+    const tableEl = $('#table'), boardEl = $('#board'), sq = $('#squid');
+    const labelH = squidLabelH(sq);
+    const fallback = { maxW: SQUID_BASE_W * 2.4, labelH: labelH };
+    if (!tableEl || !boardEl) return fallback;
+    const tr = tableEl.getBoundingClientRect();
+    const br = boardEl.getBoundingClientRect();
+    if (!tr.height || !br.height) return fallback;
+    const avail = br.top - (tr.top + 2) - labelH;
+    if (avail <= 0) return { maxW: SQUID_BASE_W * 0.6, labelH: labelH };
+    return {
+      maxW: Math.max(SQUID_BASE_W * 0.6, Math.min(SQUID_BASE_W * 2.4, avail / SQUID_RATIO)),
+      labelH: labelH
+    };
+  }
+
+  function updateSquid() {
+    const el = $('#squid');
+    if (!el) return;
+    const bb = squidBB();
+    const k = (P.squidScale ? P.squidScale(bb) : 1);
+    const fit = squidFit();
+    // 视觉倍率 k 只决定「想要的」尺寸；实际渲染宽度再由布局空间封顶
+    const w = Math.min(SQUID_BASE_W * k, fit.maxW);
+    el.style.setProperty('--squid-k', k.toFixed(3));
+    el.style.setProperty('--squid-w', w.toFixed(1) + 'px');
+    el.style.setProperty('--squid-lblh', fit.labelH.toFixed(1) + 'px');
+    const lab = el.querySelector('.squidLbl');
+    if (lab) {
+      const b = pendingBlinds || blinds;
+      lab.textContent = b.sb + '/' + b.bb + ' · ' + k.toFixed(2) + '×';
+    }
+    el.setAttribute('data-bb', String(bb));
+    el.setAttribute('data-capped', w < SQUID_BASE_W * k - 0.5 ? '1' : '0');
+  }
+
+  let squidRelayoutTimer = null;
+  function scheduleSquidRelayout() {
+    if (squidRelayoutTimer) clearTimeout(squidRelayoutTimer);
+    squidRelayoutTimer = setTimeout(() => { squidRelayoutTimer = null; updateSquid(); }, 120);
+  }
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', scheduleSquidRelayout);
+    window.addEventListener('orientationchange', scheduleSquidRelayout);
+  }
+
+  function applyModeVisual() {
+    const squid = gameMode === 'squid';
+    document.documentElement.classList.toggle('mode-squid', squid);
+    const em = $('#menuModeCur');
+    if (em) em.textContent = TR(modeInfo(gameMode).name);
+    updateSquid();
+  }
+
+  // 切换模式后：把该模式自己的盲注档案套上（对局中切换会排队到下一手）
+  function applyBlindsForCurrentMode() {
+    if (game && game.busy) {
+      // 牌局进行中：下一手开始时再由 nextHand 应用
+      return;
+    }
+    applyBlindsForMode(gameMode);
+  }
+
+  // 原生 SVG 鱿鱼：原创矢量，随 --squid-k 整体缩放
+  function buildSquid() {
+    const tableEl = $('#table');
+    if (!tableEl || $('#squid')) return;
+    const d = document.createElement('div');
+    d.id = 'squid';
+    d.setAttribute('aria-hidden', 'true');
+    d.innerHTML =
+      '<svg viewBox="0 0 120 150" xmlns="http://www.w3.org/2000/svg">' +
+      '<g class="sq-body">' +
+      '<path class="sq-fin" d="M60 6 C46 14 40 26 44 36 L60 30 L76 36 C80 26 74 14 60 6 Z"/>' +
+      '<path class="sq-mantle" d="M60 26 C42 26 32 42 32 62 C32 80 40 92 50 98 L60 104 L70 98 C80 92 88 80 88 62 C88 42 78 26 60 26 Z"/>' +
+      '<circle class="sq-eye" cx="49" cy="58" r="7"/><circle class="sq-pupil" cx="50" cy="59" r="3.2"/>' +
+      '<circle class="sq-eye" cx="71" cy="58" r="7"/><circle class="sq-pupil" cx="70" cy="59" r="3.2"/>' +
+      '<path class="sq-mouth" d="M52 78 Q60 84 68 78"/>' +
+      '</g>' +
+      '<g class="sq-tentacles">' +
+      '<path d="M42 96 C36 108 30 118 32 132"/><path d="M50 101 C46 114 42 124 44 140"/>' +
+      '<path d="M58 104 C56 116 54 128 56 146"/><path d="M68 103 C72 116 76 126 74 142"/>' +
+      '<path d="M76 99 C82 110 88 120 86 134"/><path d="M84 94 C92 104 98 112 96 126"/>' +
+      '</g>' +
+      '</svg><div class="squidLbl"></div>';
+    const board = $('#board');
+    if (board && board.parentNode === tableEl) tableEl.insertBefore(d, board);
+    else tableEl.appendChild(d);
+    updateSquid();
+  }
+
+  // ---------- 设置类弹层的关闭 ----------
+  // 从任何「主界面弹层」里打开设置（游戏模式/盲注）后，关闭时必须回到原来的界面。
+  // 只判断结算面板快照是不够的：在开场界面（还没打过一手）选模式时，
+  // 快照为空、下一手也没开始 → 原来会 hideOverlay() 关掉开场面板，留下空牌桌（用户报的「卡住」）。
+  // 这里记录「打开设置前的界面」并在关闭时还原；实在识别不了就回到开场界面，绝不留下空桌。
+  let settingsReturn = null;
+
+  // 当前主界面弹层的复原函数（供设置类弹层返回）
+  function currentScreenRestore() {
+    const ov = $('#overlay');
+    const shown = !!(ov && ov.classList.contains('show'));
+    if (!shown) return () => hideOverlay();          // 本来就在牌桌上，关掉设置即回牌桌
+    const title = ($('#ovTitle') || {}).textContent || '';
+    // 结算面板：用快照重放（正文 + 按钮都在）
+    if (/本手结束/.test(title) && lastHandBody && handOverButtons && handOverButtons.length) {
+      return () => {
+        showOverlay('本手结束 · 全部手牌', lastHandBody, handOverButtons);
+        try { sizeResultCards(); } catch (e) {}
+      };
+    }
+    // 开场/继续界面（含「使用提示」）：重新渲染一次即可，按钮都是现算的
+    if (/德州扑克|继续牌局|使用提示|德州教学/.test(title) || game.handNo === 0) {
+      return () => startScreen(!!game.handNo);
+    }
+    // 兜底：回到开场界面（带「开始/继续下一手」按钮），保证用户永远有出路
+    return () => startScreen(!!game.handNo);
+  }
+
+  function dismissSettingsOverlay() {
+    const back = settingsReturn || currentScreenRestore();
+    settingsReturn = null;
+    back();
+  }
+
+  // ---------- 血战鱿鱼：顶部持有条 + 周期结算面板 ----------
+  function squidUnitNow() {
+    return (game && game.squidUnit) ? game.squidUnit() : 0;
+  }
+  function squidHoldingOf(id) {
+    const sq = game && game.squid;
+    if (!sq || !sq.holdings) return 0;
+    return sq.holdings[id] || 0;
+  }
+  // 座位上的鱿鱼标记（持有条数）：小圆点 + 数字
+  function renderSquidBadges() {
+    const on = gameMode === 'squid';
+    seatEls.forEach((el, i) => {
+      let b = el.querySelector('.sqBadge');
+      const n = squidHoldingOf(i);
+      if (!on || !n) { if (b) b.remove(); return; }
+      if (!b) {
+        b = document.createElement('div');
+        b.className = 'sqBadge';
+        const cards = el.querySelector('.cards');
+        if (cards && cards.parentNode === el) el.insertBefore(b, cards);
+        else el.appendChild(b);
+      }
+      b.textContent = '🦑×' + n;
+      b.setAttribute('data-mul', String(P.squidMultiplier ? P.squidMultiplier(n) : 1));
+    });
+  }
+
+  // 周期结算面板：逐笔列出「谁付给谁多少」，并显示本周期你的净额
+  // ---------- 血战鱿鱼：独立的「周期结算」界面 ----------
+  // 用户要求：一局（周期）打完后不能停在最后一手上，必须有一个明确的结算画面。
+  // 这个界面是独立的全屏面板，不和普通「本手结束」混在一起。
+  // ---------- 血战鱿鱼：独立的「周期结算」界面 ----------
+  // 组成（按用户要求）：
+  //  ① 最后一手的完整结果（谁赢、牌面、各家本手净）
+  //  ② 本周期战绩总结（牌局输赢 / 罚款 / 合计）
+  //  ③ 「结算明细」按钮真正可展开：持有情况 + 逐笔罚款 + 规则
+  let squidSettleState = null;   // { settle, handHTML, open }
+
+  function sqFmt(v) {
+    const n = Number(v) || 0;
+    return n > 0 ? '+' + n : (n < 0 ? '−' + Math.abs(n) : '0');
+  }
+  function sqCls(v) {
+    const n = Number(v) || 0;
+    return n > 0 ? 'plus' : (n < 0 ? 'minus' : 'zero');
+  }
+
+  // 本周期战绩表：牌局输赢 / 罚款 / 合计
+  function squidCycleSummary(settle) {
+    const rows = game.players.map((p) => {
+      const poker = (settle.pokerNet && settle.pokerNet[p.id]) || 0;
+      const pen = (settle.penaltyNet && settle.penaltyNet[p.id]) || 0;
+      const total = (settle.totalNet && settle.totalNet[p.id] != null)
+        ? settle.totalNet[p.id] : poker + pen;
+      const held = settle.holdings ? (settle.holdings[p.id] || 0) : 0;
+      return { p: p, poker: poker, pen: pen, total: total, held: held };
+    });
+    const body = '<div class="sqSumTable">' +
+      '<div class="sqSumHead"><span>玩家</span><span>牌局</span><span>罚款</span><span>合计</span></div>' +
+      rows.map((r) => '<div class="sqSumRow' + (r.p.human ? ' me' : '') + '">' +
+        '<span class="nm">' + r.p.name + (r.held ? ' 🦑×' + r.held : '') + '</span>' +
+        '<span class="' + sqCls(r.poker) + '">' + sqFmt(r.poker) + '</span>' +
+        '<span class="' + sqCls(r.pen) + '">' + sqFmt(r.pen) + '</span>' +
+        '<span class="tot ' + sqCls(r.total) + '">' + sqFmt(r.total) + '</span>' +
+        '</div>').join('') +
+      '</div>';
+    return body;
+  }
+
+  function squidSettleBody(settle, opts) {
+    const o = opts || {};
+    const nameOf = (id) => (game.players[id] ? game.players[id].name : '玩家' + id);
+    const myTotal = (settle.totalNet && settle.totalNet[0] != null)
+      ? settle.totalNet[0]
+      : ((settle.net && settle.net[0]) || 0);
+    const myPoker = (settle.pokerNet && settle.pokerNet[0]) || 0;
+    const myPen = (settle.penaltyNet && settle.penaltyNet[0]) || 0;
+
+    // ① 头部
+    let body = '<div class="sqSettleHero">' +
+      '<div class="sqSettleRound">🦑 第 <b>' + ((settle.cycleNo || 0) + 1) + '</b> 轮周期结算</div>' +
+      '<div class="sqSettleMeta">单价 <b>' + settle.unit + '</b> 分/条（小盲:大盲:鱿鱼 = 1:2:5） · 已发 <b>' +
+      (settle.handed || 0) + '/' + (settle.quota || 0) + '</b> 条</div>' +
+      '<div class="sqSettleModeTag">' + TR('结算口径：') + TR(settleModeLabel()) + '</div>' +
+      '</div>';
+
+    // ② 你本轮合计
+    body += '<div class="sqSettleNet ' + sqCls(myTotal) + '">' +
+      '<span>你本轮合计</span><b>' + sqFmt(myTotal) + '</b><em>分</em></div>' +
+      '<div class="sqMySplit">牌局 <b class="' + sqCls(myPoker) + '">' + sqFmt(myPoker) + '</b>' +
+      ' ＋ 罚款 <b class="' + sqCls(myPen) + '">' + sqFmt(myPen) + '</b></div>';
+
+    // ③ 本周期战绩总结
+    body += '<div class="sqSettleSecTitle">本周期战绩</div>' + squidCycleSummary(settle);
+    // 本周期补码单独标注：补码是外部注入，不计入盈亏
+    const myRebuy = (settle.rebuys && settle.rebuys[0]) || 0;
+    if (myRebuy > 0) {
+      body += '<div class="sqRebuyNote">本周期你补码 <b>' + myRebuy +
+        '</b> 分（已从「牌局」中扣除，不计入盈亏）</div>';
+    }
+
+    // ④ 最后一手
+    if (o.handHTML) {
+      body += '<div class="sqSettleSecTitle">最后一手</div>' +
+        '<div class="sqLastHand">' + o.handHTML + '</div>';
+    }
+
+    // ⑤ 明细（默认收起，由按钮展开）
+    if (o.detailOpen) {
+      body += '<div class="sqSettleSecTitle">本轮持有</div>' +
+        '<div class="sqHold">' + game.players.map((p) => {
+          const n = settle.holdings ? (settle.holdings[p.id] || 0) : 0;
+          const mul = P.squidMultiplier ? P.squidMultiplier(n) : 1;
+          return '<span class="' + (n ? 'has' : 'none') + (p.human ? ' me' : '') + '">' +
+            p.name + (n ? ' 🦑×' + n + (mul > 1 ? '（×' + mul + '）' : '') : ' · 无') + '</span>';
+        }).join('') + '</div>';
+
+      body += '<div class="sqSettleSecTitle">罚款明细</div>';
+      if (settle.rows && settle.rows.length) {
+        body += '<div class="sqRows">' + settle.rows.map((r) =>
+          '<div class="sqRow' + (r.from === 0 ? ' mine' : '') + '">' +
+          '<span>' + nameOf(r.from) + '</span><i>→</i><span>' + nameOf(r.to) + '</span>' +
+          '<b class="pay">' + r.amount + '</b>' +
+          '<em>' + (settle.settleMode === 'perSquid'
+            ? r.squids + '条×' + r.mul
+            : '×' + r.mul) + '</em></div>').join('') + '</div>';
+      } else {
+        body += '<div class="tip">本轮每人都拿到了鱿鱼，<b>无人需要支付罚款</b>。</div>';
+      }
+      if (settle.shortTotal) {
+        body += '<div class="tip">⚠️ 有玩家筹码不足，按余额结算（欠付 ' + settle.shortTotal + ' 分）。</div>';
+      }
+      body += '<div class="sqSettleRules">单价 = <b>小盲:大盲:鱿鱼 = 1:2:5</b> · 周期配额 <b>人数+3</b> 条 · ' +
+        '每底池 1 条（首个底池 2 条）· 平分不发鱼且下一池 +1 · 持有 <b>3/5/7</b> 条单价 ×<b>2/3/4</b> · ' +
+        '只剩 1 人无鱼时提前结算 · 无鱼者向每个持有者分别支付</div>';
+    }
+
+    return body;
+  }
+
+  // 打开独立周期结算界面。opts: { handHTML, onContinue }
+  function showSquidSettle(settle, opts) {
+    if (!settle) return;
+    const o = (opts && typeof opts === 'object') ? opts : { onContinue: opts };
+    const keepOpen = squidSettleState && squidSettleState.open;
+    squidSettleState = {
+      settle: settle,
+      handHTML: o.handHTML || (squidSettleState && squidSettleState.handHTML) || '',
+      open: !!keepOpen,
+      onContinue: o.onContinue || (squidSettleState && squidSettleState.onContinue)
+    };
+    renderSquidSettle();
+  }
+
+  function renderSquidSettle() {
+    const st = squidSettleState;
+    if (!st) return;
+    const body = squidSettleBody(st.settle, { handHTML: st.handHTML, detailOpen: st.open });
+    const btns = [];
+    btns.push({
+      label: '开始新一轮 ▶', cls: 'primary', onClick: () => {
+        hideOverlay();
+        squidSettleState = null;
+        if (st.onContinue) st.onContinue(); else nextHand();
+      }
+    });
+    btns.push({
+      label: st.open ? '收起明细 ▲' : '🦑 结算明细 ▼', cls: 'ghost', onClick: () => {
+        st.open = !st.open;
+        renderSquidSettle();
+      }
+    });
+    btns.push({ label: '📜 历史', cls: 'ghost', onClick: () => openHistory(btns) });
+    // 记录返回点：历史返回时回到这个界面
+    lastHandBody = body;
+    handOverButtons = btns.slice();
+    showOverlay('🦑 血战鱿鱼 · 周期结算', body, btns);
+    try { sizeResultCards(); } catch (e) {}
+  }
+
+  function chooseMode(key) {
+    const m = modeInfo(key);
+    if (m.key === gameMode && !pendingMode) {
+      dismissSettingsOverlay();
+      showToast(TR('当前已是') + TR(m.name));
+      return;
+    }
+    try { localStorage.setItem(LS_MODE, m.key); } catch (e) {}
+    // handLive 是 UI 侧的「正在打一手」标记，只在 onHandEnd 里复位。
+    // 任何异常路径都可能让它卡在 true（曾导致选模式被永久排队、看起来像卡死）。
+    // 所以以引擎的 game.busy 为可信来源：只要引擎空闲就立即生效。
+    const handRunning = !!game.busy;
+    if (!handRunning && handLive) {
+      // 引擎已空闲但标记没清 → 自愈，避免永久排队
+      handLive = false;
+    }
+    if (handRunning) {
+      pendingMode = m.key;
+      applyModeVisual();
+      dismissSettingsOverlay();
+      showToast(TR('已选择 ') + TR(m.name) + TR('，下一手生效'), 2600);
+      return;
+    }
+    pendingMode = null;
+    gameMode = m.key;
+    game.gameMode = m.key;
+    applyModeVisual();
+    // 切模式 → 套用该模式自己的盲注（普通模式回到之前那个，鱿鱼模式用它自己的）
+    applyBlindsForMode(gameMode);
+    dismissSettingsOverlay();
+    showToast(TR('已切换为 ') + TR(m.name) +
+      (m.key === 'squid' ? TR('：机器人更凶，鱿鱼随盲注变大') : ''), 3000);
+  }
+
+  function openModePicker() {
+    settingsReturn = currentScreenRestore();
+    const cur = pendingMode || gameMode;
+    const bb = squidBB();
+    const k = (P.squidScale ? P.squidScale(bb) : 1);
+    const rows = MODES.map((m) => {
+      const on = m.key === cur ? ' active' : '';
+      const extra = m.key === 'squid'
+        ? '<span>' + TR('当前盲注 ' + blinds.sb + '/' + blinds.bb + ' → 体型 ' + k.toFixed(2) + '×') + '</span>'
+        : '<span>' + TR(m.desc || '') + '</span>';
+      return '<button class="modeOpt' + on + '" data-mode="' + m.key + '">' +
+        '<b>' + (m.key === 'squid' ? '🦑 ' : '🃏 ') + TR(m.name) + '</b>' + extra + '</button>';
+    }).join('');
+    const settleRows = [
+      { key: 'perSquid', name: '默认：每条鱼都要付', desc: '单价 × 倍数 × 持有条数（3 条 ×2 → 单价×2×3）', on: squidSettleMode === 'perSquid' },
+      { key: 'perHolder', name: 'KPC 原版', desc: '单价 × 倍数，不乘条数（3 条 ×2 → 单价×2）', on: squidSettleMode === 'perHolder' }
+    ].map((m) => '<button class="settleOpt' + (m.on ? ' active' : '') + '" data-settle="' + m.key + '">' +
+      '<b>' + TR(m.name) + '</b><span>' + TR(m.desc) + '</span></button>').join('');
+    showOverlay('游戏模式',
+      '<div class="modeGrid">' + rows + '</div>' +
+      '<div class="sqSettlePick"><div class="sqSettlePickTitle">🦑 鱿鱼结算口径</div>' +
+      '<div class="settleGrid">' + settleRows + '</div></div>' +
+      '<div class="tip">' + TR('· 只改机器人打法与牌桌外观，规则、牌型、边池、权益计算完全不变。') +
+      '<br>' + TR('· 血战鱿鱼的体型随盲注缩放：盲注越大，鱿鱼越大（10 大盲 = 1.00×）。') +
+      '<br>' + TR('· 对局进行中切换会排到下一手生效。') +
+      '<br>' + TR('· 鱿鱼规则（参考 KPC LIVE）：每周期 人数+3 条；每底池 1 条（首个底池 2 条）；' +
+        '平分底池不发鱼、下一底池 +1；持有 3/5/7 条时单价 ×2/×3/×4；只剩 1 人无鱼即结算，' +
+        '无鱼者向每个持有者分别支付；单价 = 2 个大盲。') +
+      '<br><span id="sqModeNote">' + TR('· 当前结算口径：' + settleModeLabel()) + '</span>' +
+      '</div>',
+      [{ label: '关闭', cls: 'ghost', onClick: dismissSettingsOverlay }]);
+    qa('.modeOpt').forEach((el) => {
+      el.addEventListener('click', () => chooseMode(el.dataset.mode));
+    });
+    qa('.settleOpt').forEach((el) => {
+      el.addEventListener('click', () => {
+        setSettleMode(el.dataset.settle);
+        // 就地刷新选中态，不关面板（用户可能还想改模式）
+        qa('.settleOpt').forEach((x) => x.classList.toggle('active', x.dataset.settle === squidSettleMode));
+        const note = document.getElementById('sqModeNote');
+        if (note) note.textContent = settleModeLabel();
+        showToast(TR('鱿鱼结算口径：') + TR(el.querySelector('b').textContent), 2400);
+      });
     });
   }
 
@@ -124,7 +674,8 @@
     d.dataset.i = String(i);
     d.innerHTML = '<div class="pos blank"></div><div class="cards"></div>' +
       '<div class="info"><span class="nm"></span><span class="st">0</span></div>' +
-      '<div class="bet"></div><div class="act"></div>';
+      '<div class="bet"></div><div class="act"></div>' +
+      '<div class="dbtn" hidden>D</div>';
     table.appendChild(d);
     seatEls.push(d);
   }
@@ -154,7 +705,7 @@
     $('#btnCall').textContent = '过牌';
     $('#btnRaise').textContent = '加注';
     $('#slider').disabled = true;
-    const def = ['2.5BB', '3BB', '4BB', '全下'];
+    const def = ['3BB', '4BB', '5BB', '全下'];
     qa('button.quick').forEach((b, i) => { b.disabled = true; b.textContent = def[i]; });
   }
 
@@ -172,6 +723,28 @@
     d.innerHTML = '<span>' + rankLabel(r) + '</span><span class="s">' + SUITS[s] + '</span>';
     return d;
   }
+  // 只在牌真的变化时重建 DOM：
+  // 原来每次 render 都 innerHTML='' 重建全部牌，导致入场动画每帧重播（看到“闪”）
+  // 并且每回合十几次重建 17 个节点，是卡顿的主因。
+  function setCards(box, cards, faceDown, big) {
+    const key = cards.join(',') + '|' + (faceDown ? 'b' : 'f');
+    const hn = String(game.handNo);
+    const handChanged = box.dataset.hn !== hn;
+    if (box.dataset.ck === key && !handChanged) return;   // 内容没变，什么都不做
+    const oldCount = Number(box.dataset.cn || 0);
+    const grew = cards.length > oldCount;
+    box.dataset.ck = key;
+    box.dataset.cn = String(cards.length);
+    box.dataset.hn = hn;
+    box.innerHTML = '';
+    cards.forEach((c, i) => {
+      const cel = cardEl(c, faceDown, big);
+      // 只有新发的牌才播动画：换手或牌数增加；翻牌亮牌不重播
+      if (handChanged || (grew && i >= oldCount)) cel.classList.add('new');
+      box.appendChild(cel);
+    });
+  }
+
   function cardHTML(card) {
     if (card == null) return '';
     const r = (card >> 2) + 2, s = card & 3;
@@ -381,11 +954,32 @@
       if (rb.textContent !== t) rb.textContent = t;
     }
     $('#handNo').textContent = '第 ' + game.handNo + ' 手';
-    $('#pot').textContent = '底池 ' + game.pot;
+    const potEl = $('#pot');
+    const potTxt = '底池 ' + game.pot;
+    if (potEl.textContent !== potTxt) {
+      potEl.textContent = potTxt;
+      // 底池变化时轻微放大一次，让「又加钱了」看得见
+      potEl.classList.remove('pulse');
+      void potEl.offsetWidth;
+      potEl.classList.add('pulse');
+    }
+
+    // 顶栏鱿鱼进度：仅在 squid 模式显示「已发/配额 + 单价」
+    const chip = $('#sqChip');
+    if (chip) {
+      const sq = game.squid;
+      const show = gameMode === 'squid' && sq;
+      chip.hidden = !show;
+      if (show) {
+        const t = '🦑 ' + sq.handed + '/' + sq.quota;
+        if (chip.textContent !== t) chip.textContent = t;
+        chip.title = '本周期已发 ' + sq.handed + ' / ' + sq.quota + ' 条 · 单价 ' +
+          game.squidUnit() + ' 分/条（小盲:大盲:鱿鱼 = 1:2:5）';
+      }
+    }
 
     const com = $('#community');
-    com.innerHTML = '';
-    game.community.forEach((c) => com.appendChild(cardEl(c, false, true)));
+    setCards(com, game.community.slice(), false, true);
 
     game.players.forEach((p, i) => {
       const el = seatEls[i];
@@ -407,15 +1001,20 @@
       }
       el.querySelector('.act').textContent = act;
 
+      // 庄家位标记：贴在座位内侧上方，不占用 info 高度
+      const dbtn = el.querySelector('.dbtn');
+      if (dbtn) dbtn.hidden = !(game.button === p.id && dealt);
+
       const cd = el.querySelector('.cards');
-      cd.innerHTML = '';
-      if (dealt) p.hole.forEach((c) => cd.appendChild(cardEl(c, !(p.human || p.shown), false)));
+      setCards(cd, dealt ? p.hole.slice() : [], !(p.human || p.shown), false);
 
       el.classList.toggle('out', !dealt);
       el.classList.toggle('folded', dealt && p.folded && !p.shown);
       el.classList.toggle('turn', game.turnId === p.id);
       el.classList.toggle('winner', p.shown && p.won > 0);
     });
+
+    if (gameMode === 'squid') { scheduleSquidRelayout(); renderSquidBadges(); }
 
     // 非人类回合：操作栏留在原地，只更新“等谁”的提示（高度不变）
     if (!controlsActive) {
@@ -438,6 +1037,9 @@
   /* ---------- 覆盖层 ---------- */
   function showOverlay(title, bodyHTML, buttons) {
     $('#ovTitle').textContent = title;
+    // 清掉历史面板旧版残留：曾用 insertBefore 把「← 返回」条插到 .rbox 上，
+    // 每开一次历史就多一条。这里兜底移除 ovBody 之外的多余工具条。
+    qa('.rbox > .toolbar, .rbox > #hClose').forEach((el) => el.remove());
     $('#ovBody').innerHTML = bodyHTML;
     const bar = $('#ovBtns');
     bar.innerHTML = '';
@@ -486,7 +1088,25 @@
         : Math.min(Math.max(P.limits.bb, g.minRaise), maxTarget);
       const slider = $('#slider');
       slider.min = minTarget; slider.max = maxTarget; slider.step = 5;
-      let def = Math.round((g.currentBet + Math.max(0.6 * Math.max(g.pot, P.limits.bb), g.minRaise)) / 5) * 5;
+      // 默认尺度：翻前 2.5BB 开池（每个平跟 +0.5BB），面对加注 3x；
+      // 翻后无人下注 60% 底池，面对下注加注到 3x（或 底池+60%，取大）
+      const preflop = g.community.length === 0;
+      let def;
+      if (preflop) {
+        if (g.currentBet > P.limits.bb) {
+          def = g.currentBet * 3;
+        } else {
+          const limpers = g.players.filter((o) => !o.folded && o.id !== p.id
+            && o.bet >= P.limits.bb && o.bet <= g.currentBet
+            && (g.posLabels[o.id] || '') !== '大盲 BB').length;
+          def = P.limits.bb * (2.5 + 0.5 * limpers);
+        }
+      } else if (toCall > 0) {
+        def = Math.max(g.currentBet * 3, g.currentBet + 0.6 * g.pot);
+      } else {
+        def = 0.6 * g.pot;
+      }
+      def = Math.round(def / 5) * 5;
       slider.value = Math.min(maxTarget, Math.max(minTarget, def));
       humCtx = { p, toCall, g, minTarget, maxTarget };
 
@@ -498,14 +1118,15 @@
       const canRaise = toCall > 0 ? (maxTarget > g.currentBet) : (maxTarget >= P.limits.bb);
       setControlsActive(canRaise);
 
-      // 快捷按钮上下文自适应：翻牌前按 BB 倍数，翻牌后按底池比例
-      const preflop = g.community.length === 0;
-      const specs = preflop ? [2.5, 3, 4] : [0.5, 0.75, 1];
+      // 快捷按钮上下文自适应：翻前按 BB 倍数，翻牌后按底池比例
+      // 翻前去掉 2.5BB（与默认开池尺度重复，几乎用不到），换成多平跟时的 5BB
+      const specs = preflop ? [3, 4, 5] : [0.5, 0.75, 1];
+      const facingRaise = preflop && g.currentBet > P.limits.bb;
       qa('button.quick').forEach((b, i) => {
         if (i >= 3) { b.dataset.mode = 'max'; b.dataset.val = 'max'; b.textContent = '全下'; return; }
         b.dataset.mode = preflop ? 'bb' : 'pot';
         b.dataset.val = String(specs[i]);
-        b.textContent = preflop ? (specs[i] + 'BB')
+        b.textContent = preflop ? (specs[i] + (facingRaise ? 'x' : 'BB'))
           : (specs[i] === 0.5 ? '½ 池' : specs[i] === 0.75 ? '¾ 池' : '1 池');
       });
 
@@ -562,6 +1183,41 @@
     L.push('## 牌局描述');
     L.push('');
     L.push('- 形式：无限注德州（NLHE），' + rec.players.length + ' 人桌，盲注 ' + rec.blinds + '，起始买入 1000 分');
+    if (rec.mode && rec.mode !== 'standard') {
+      const mi = modeInfo(rec.mode);
+      const kk = (P.squidScale && rec.blinds) ? P.squidScale(Number(String(rec.blinds).split('/')[1])) : 1;
+      L.push('- 游戏模式：**' + mi.name + '**（机器人激进度上调；鱿鱼体型 ' + kk.toFixed(2) + '×，随盲注缩放）');
+      if (rec.squid) {
+        const sq = rec.squid;
+        const hold = rec.players.map((pp) => pp.name + (sq.holdings && sq.holdings[pp.id] ? '🦑×' + sq.holdings[pp.id] : '·无')).join('  ');
+        L.push('- 鱿鱼周期：第 **' + (sq.cycleNo + 1) + '** 轮 · 已发 **' + sq.handed + '/' + sq.quota +
+          '** 条 · 本手第 ' + sq.potNo + ' 个底池');
+        L.push('- 本周期持有：' + hold);
+        if (sq.award && sq.award.awarded) {
+          L.push('- 本手获得：' + sq.award.entries.map((e) => e.name + '（累计 ×' + e.total + '）').join('、'));
+        }
+        if (sq.award && sq.award.tie) L.push('- 本池平分：不发鱿鱼，下一底池 +1 条');
+        if (sq.settle) {
+          const st2 = sq.settle;
+          L.push('');
+          L.push('### 🦑 周期结算（第 ' + (st2.cycleNo + 1) + ' 轮）');
+          L.push('');
+          L.push('- 单价 **' + st2.unit + '** 分/条（小盲:大盲:鱿鱼 = 1:2:5）；口径：' + settleModeLabel() + '；结算前已发 ' + st2.handed + ' 条');
+          const netTxt = rec.players.map((pp) => {
+            const v = (st2.net && st2.net[pp.id]) || 0;
+            return pp.name + ' ' + (v > 0 ? '+' + v : (v < 0 ? '−' + Math.abs(v) : '0'));
+          }).join(' · ');
+          L.push('- 净额：' + netTxt);
+          if (st2.rows && st2.rows.length) {
+            L.push('- 支付明细：' + st2.rows.map((r) =>
+              rec.players[r.from].name + '→' + rec.players[r.to].name + ' ' + r.amount + '（×' + r.mul + '）').join('；'));
+          } else {
+            L.push('- 本周期人人有鱼，**无人付罚款**');
+          }
+          if (st2.shortTotal) L.push('- ⚠️ 有玩家筹码不足，欠付 ' + st2.shortTotal + ' 分（按余额结算）');
+        }
+      }
+    }
     L.push('- 庄家：' + rec.button + '；本手底池合计 **' + rec.potTotal + '** 分');
     L.push('- 公共牌：' + (rec.board.length ? rec.board.join(' ') : '（未发牌，翻牌前结束）'));
     L.push('');
@@ -854,7 +1510,8 @@
       // 结构化字段：供「刷新续局」与历史面板使用
       stacks: rec.players.map((p) => p.stackEnd),
       names: rec.players.map((p) => p.name),
-      buttonIdx: game.button
+      buttonIdx: game.button,
+      mode: rec.mode || 'standard'
     };
     history.unshift(item);
     if (history.length > 200) history.length = 200;
@@ -891,7 +1548,13 @@
       (h.savedPath ? '<div class="badge on" style="margin-top:6px">📄 notes/' + esc(h.savedPath.replace(/^notes\//, '')) + '</div>' : '') +
       '</div>').join('');
 
-    const body = '<div class="toolbar">' +
+    // 「← 返回」放在 ovBody 内部：showOverlay 每次都会重写 ovBody/ovBtns 的 innerHTML，
+    // 这样返回条不会残留到结算面板（旧实现用 insertBefore 插到 .rbox，每开一次历史就多一条）
+    const backRow = '<div class="toolbar">' +
+      '<button class="ghost" id="hClose">← 返回</button>' +
+      '<span class="spacer"></span>' +
+      '</div>';
+    const body = backRow + '<div class="toolbar">' +
       '<button class="ghost" id="hAuto">自动存盘：' + (autoSave ? '开' : '关') + '</button>' +
       '<button class="ghost" id="hSaveAll">' + (IS_NATIVE ? '全部存到手机' : '全部存入 notes/') + '</button>' +
       '<button class="ghost" id="hExport">⬇ 导出全部</button>' +
@@ -904,11 +1567,7 @@
     const bodyEl = $('#ovBody');
 
     // 「← 返回」：有结算面板则回结算面板，否则回牌桌
-    const backBar = document.createElement('div');
-    backBar.className = 'toolbar';
-    backBar.innerHTML = '<button class="ghost" id="hClose">← 返回</button>';
-    bodyEl.parentNode.insertBefore(backBar, bodyEl);
-    bodyEl.parentNode.querySelector('#hClose').addEventListener('click', () => {
+    bodyEl.querySelector('#hClose').addEventListener('click', () => {
       if (handOverButtons.length) showOverlay('本手结束 · 全部手牌', lastHandBody, handOverButtons);
       else hideOverlay();
     });
@@ -1059,7 +1718,7 @@
         '<div class="rh">' + (p.human ? '' : (p.styleName ? p.styleName + ' · ' : '')) + hn + ' · ' + start + ' → ' + p.stack + '</div></div>' +
         '<div class="rwin ' + netCls + '">' + netTxt + '</div></div>';
     });
-    const html = '<div class="resWrap">' + inner + '</div>';
+    let html = '<div class="resWrap">' + inner + '</div>';
     const buttons = [];
     if (me.stack > 0) {
       buttons.push({ label: '下一手 ▶', cls: 'primary', onClick: () => { hideOverlay(); nextHand(); } });
@@ -1070,9 +1729,31 @@
       buttons.push({ label: '清零重开', cls: 'ghost', countdown: 5, onClick: () => { hideOverlay(); game.reset(); saveState(); nextHand(); } });
     }
     buttons.push({ label: '📜 历史', cls: 'ghost', onClick: () => openHistory(buttons) });
+    // 血战鱿鱼：本手是否有鱿鱼变动（非周期结束时，只在本手面板里加一行提示）
+    const sqRec = rec.squid;
+    const sqSettleNow = sqRec && sqRec.settle ? sqRec.settle : null;
+    if (sqRec && !sqSettleNow) {
+      const sqState = game.squid;
+      if (sqState) {
+        html = '<div class="sqSettleBanner small">🦑 周期 ' + sqState.handed + '/' + sqState.quota + ' 条' +
+          (sqRec.award && sqRec.award.awarded
+            ? ' · 本手 ' + sqRec.award.entries.map((e) => e.name + '×' + e.total).join('、')
+            : '') +
+          (sqRec.award && sqRec.award.tie ? ' · 平分不发鱼，下一池 +1' : '') +
+          '</div>' + html;
+      }
+    }
     lastHandBody = html;
     handOverButtons = buttons.slice();
     handLive = false;
+    // 血战鱿鱼周期结束：不显示普通「本手结束」，直接进入独立结算界面。
+    // 注意：必须先算完 html 再存快照，否则历史返回时会丢掉鱿鱼提示行。
+    if (sqSettleNow) {
+      handLive = false;
+      // 把「最后一手」的完整结果一并传进结算界面（用户要求：能看到当局结算）
+      showSquidSettle(sqSettleNow, { handHTML: html, onContinue: () => nextHand() });
+      return;
+    }
     showOverlay('本手结束 · 全部手牌', html, buttons);
     sizeResultCards();
   }
@@ -1139,10 +1820,30 @@
     }
     if (game.busy) return;
     if (pendingBlinds) {
-      P.setBlinds(pendingBlinds.sb, pendingBlinds.bb);
+      const pb = pendingBlinds;
       pendingBlinds = null;
+      commitBlinds(pb.sb, pb.bb);
     }
-    game.startHand().catch((e) => { log('⚠️ ' + e.message); console.error(e); });
+    if (pendingMode) {
+      gameMode = pendingMode;
+      pendingMode = null;
+      game.gameMode = gameMode;
+      applyModeVisual();
+      // 模式落地时一并套用该模式的盲注（并清掉本手排队的盲注，避免互相覆盖）
+      pendingBlinds = null;
+      applyBlindsForMode(gameMode, true);
+      log('🦑 游戏模式：' + modeInfo(gameMode).name +
+        '（盲注 ' + blinds.sb + '/' + blinds.bb +
+        (gameMode === 'squid' ? '，鱿鱼体型 ' + (P.squidScale ? P.squidScale(blinds.bb).toFixed(2) : '1.00') + '×' : '') + '）');
+    }
+    game.startHand()
+      .catch((e) => {
+        log('⚠️ ' + e.message);
+        console.error(e);
+        // 开局失败必须把标记复位，否则后续「切换模式」会被永久排队
+        handLive = false;
+        game.busy = false;
+      });
     handLive = true;
   }
   function startScreen(resumed) {
@@ -1236,7 +1937,7 @@
     const btn = $('#btnMenu');
     const panel = $('#menuPanel');
     const closeBtn = $('#menuClose');
-    const list = $('#menuLangList');
+    const list = $('#menuLangPop');
     const curLabel = $('#menuLangCur');
     const menuHand = $('#menuHand');
     if (!btn || !panel) return;
@@ -1246,18 +1947,37 @@
       return l ? l.name : code;
     };
 
+    // JS 动态插入的文字不经过 i18n 的 DOM 遍历，需要显式翻译
+    function i18nT(s) {
+      try { return (window.I18N && I18N.t) ? I18N.t(s) : s; } catch (e) { return s; }
+    }
+
     function buildLangList() {
       if (!window.I18N || !list) return;
       const active = pendingLang || I18N.lang;
-      list.innerHTML = I18N.LANGS.map((l) =>
-        '<button data-code="' + l.code + '" class="' +
-        (l.code === I18N.lang ? 'on ' : '') + (l.code === pendingLang ? 'pending' : '') + '">' +
-        (l.code === active ? '✓ ' : '') + l.name + '</button>'
-      ).join('');
-      list.querySelectorAll('button').forEach((b) => {
-        b.addEventListener('click', () => { requestLang(b.getAttribute('data-code')); });
+      list.innerHTML = '<div class="langPopHead">' + i18nT('界面语言 · 切换后重载') + '</div>' +
+        '<div class="langPopGrid">' + I18N.LANGS.map((l) =>
+          '<button data-code="' + l.code + '" class="' +
+          (l.code === I18N.lang ? 'on ' : '') + (l.code === pendingLang ? 'pending' : '') + '">' +
+          (l.code === active ? '✓ ' : '') + l.name + '</button>'
+        ).join('') + '</div>';
+      list.querySelectorAll('.langPopGrid button').forEach((b) => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          requestLang(b.getAttribute('data-code'));
+          // 选完收起浮层（下一局生效的提示仍会弹 toast）
+          list.hidden = true;
+          syncLangRow();
+        });
       });
-      if (curLabel) curLabel.textContent = langName(active);
+      syncLangRow();
+    }
+
+    // 「语言」行右侧只显示当前语言 + ▾
+    function syncLangRow() {
+      const em = $('#menuLangCur');
+      if (!em) return;
+      em.textContent = langName(pendingLang || (window.I18N ? I18N.lang : 'zh')) + ' ▾';
     }
 
     function positionPanel(anchorEl) {
@@ -1272,36 +1992,42 @@
       const hn = $('#handNo');
       if (menuHand && hn) menuHand.textContent = hn.textContent;
       buildLangList();
-      if (list) list.hidden = true;
+      const pop = $('#menuLangPop');
+      if (pop) pop.hidden = true;
+      buildFontPills();
       const rl = $('#menuRebuyLbl');
       if (rl) rl.textContent = '买入 ＋' + game.currentBuyIn();
     }
-    function closeMenu() { panel.hidden = true; if (list) list.hidden = true; }
+    function closeMenu() {
+      panel.hidden = true;
+      const pop = $('#menuLangPop');
+      if (pop) pop.hidden = true;
+    }
 
     // 面板挂到 body，避免被顶栏层叠上下文压在弹层下面
     if (panel && panel.parentNode !== document.body) document.body.appendChild(panel);
 
-    const fontList = $('#menuFontList');
     const fontCur = $('#menuFontCur');
+    const fontPills = $('#menuFontPills');
 
-    function buildFontList() {
-      if (!fontList) return;
+    // 方案 A：字号做成一行胶囊，点即生效；不再展开列表
+    function buildFontPills() {
+      if (!fontPills) return;
       const cur = currentFont();
-      fontList.innerHTML = FS_LEVELS.map((l) =>
-        '<button data-fs="' + l.k + '" class="' + (l.k === cur ? 'on' : '') + '">' +
-        (l.k === cur ? '✓ ' : '') + l.n + '</button>'
+      fontPills.innerHTML = FS_LEVELS.map((l) =>
+        '<button data-fs="' + l.k + '" class="' + (l.k === cur ? 'on' : '') + '">' + l.n + '</button>'
       ).join('');
-      fontList.querySelectorAll('button').forEach((b) => {
-        b.addEventListener('click', () => {
+      fontPills.querySelectorAll('button').forEach((b) => {
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
           const k = applyFont(b.getAttribute('data-fs'));
-          buildFontList();
+          buildFontPills();
           if (fontCur) fontCur.textContent = fontName(k);
           showToast('字号：' + fontName(k));
         });
       });
       if (fontCur) fontCur.textContent = fontName(cur);
     }
-    buildFontList();
 
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1326,13 +2052,16 @@
       item.addEventListener('click', () => {
         const act = item.getAttribute('data-act');
         if (act === 'lang') {
-          if (list) list.hidden = !list.hidden;
-          if (fontList) fontList.hidden = true;
+          const pop = $('#menuLangPop');
+          if (pop) pop.hidden = !pop.hidden;
           return;
         }
         if (act === 'font') {
-          if (fontList) { buildFontList(); fontList.hidden = !fontList.hidden; }
-          if (list) list.hidden = true;
+          return;   // 字号已改为胶囊直选，不再展开列表
+        }
+        if (act === 'mode') {
+          closeMenu();
+          openModePicker();
           return;
         }
         if (act === 'rebuy') {
@@ -1365,10 +2094,10 @@
       showToast('已切换为 ' + langNameOf(code));
     }
     const cur = $('#menuLangCur');
-    if (cur) cur.textContent = langNameOf(pendingLang || I18N.lang);
-    const list = $('#menuLangList');
-    if (list && !list.hidden) {
-      list.querySelectorAll('button').forEach((b) => {
+    if (cur) cur.textContent = langNameOf(pendingLang || I18N.lang) + ' ▾';
+    const pop = $('#menuLangPop');
+    if (pop && !pop.hidden) {
+      pop.querySelectorAll('.langPopGrid button').forEach((b) => {
         const c = b.getAttribute('data-code');
         b.className = (c === I18N.lang ? 'on ' : '') + (c === pendingLang ? 'pending' : '');
         b.textContent = ((pendingLang || I18N.lang) === c ? '✓ ' : '') + langNameOf(c);
@@ -1437,7 +2166,10 @@
 
   /* ---------- 启动 ---------- */
   initTheme();
+  loadMode();          // 先定模式，再按模式加载各自的盲注档位
   loadBlinds();
+  loadSettleMode();    // 鱿鱼结算口径（默认 perSquid：每条鱼各收一次）
+  buildSquid();
   setControlsIdle('准备中…');
   const resumed = restoreState();
   render();
@@ -1471,5 +2203,32 @@
 
   // 自动化测试入口
   window.__poker = { game, nextHand, getBlinds: () => blinds, getPending: () => pendingBlinds,
-    setBlinds: chooseBlinds, limits: P.limits };
+    setBlinds: chooseBlinds, limits: P.limits,
+    getMode: () => gameMode, getPendingMode: () => pendingMode, setMode: chooseMode,
+    // 只读：结算面板快照是否存在（回归用例断言「切换设置后回到结算面板」用）
+    hasSettlement: () => !!(lastHandBody && handOverButtons && handOverButtons.length),
+    // 只读/测试辅助：回到开场界面（回归用例「开场界面选模式」用）
+    showStartScreen: (resumed) => startScreen(!!resumed),
+    // 测试辅助：直接打开鱿鱼周期结算界面
+    showSquidSettle: (settle, opts) => showSquidSettle(settle, opts),
+    // 鱿鱼结算口径
+    getSettleMode: () => squidSettleMode,
+    setSettleMode: setSettleMode,
+    // 测试辅助：读取/写入某模式的盲注档案（不经过 UI，避开 busy 排队）
+    getBlindsForMode: (m) => Object.assign({}, blindsByMode[m]),
+    // 测试辅助：强制落地排队中的模式（避开 busy 排队，用于把状态压到确定值）
+    forceMode: (m) => {
+      pendingMode = null;
+      gameMode = m;
+      game.gameMode = m;
+      applyModeVisual();
+      applyBlindsForMode(m, true);
+      return { mode: gameMode, blinds: Object.assign({}, blinds) };
+    },
+    setBlindsForMode: (m, sb, bb) => {
+      blindsByMode[m] = { sb: sb, bb: bb };
+      persistBlinds();
+      if (m === gameMode) applyBlindsForMode(m, true);
+    },
+    squidK: () => (P.squidScale ? P.squidScale(squidBB()) : 1) };
 })();

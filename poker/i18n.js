@@ -89,7 +89,10 @@
       const targets = [];
       let n;
       while ((n = walker.nextNode())) {
-        if (/[\u4e00-\u9fa5]/.test(n.nodeValue)) targets.push(n);
+        if (!/[\u4e00-\u9fa5]/.test(n.nodeValue)) continue;
+        // 标了 data-no-i18n 的子树（如教练提示）保持中文原文
+        if (n.parentElement && n.parentElement.closest && n.parentElement.closest('[data-no-i18n]')) continue;
+        targets.push(n);
       }
       targets.forEach((t) => {
         if (t.__i18nOrig == null) t.__i18nOrig = t.nodeValue;   // 记住中文原文
@@ -99,6 +102,7 @@
       // 属性：title / placeholder / aria-label
       const els = node.querySelectorAll ? node.querySelectorAll('[title],[placeholder],[aria-label]') : [];
       els.forEach((el) => {
+        if (el.closest && el.closest('[data-no-i18n]')) return;
         ['title', 'placeholder', 'aria-label'].forEach((a) => {
           const v = el.getAttribute(a);
           if (v && /[\u4e00-\u9fa5]/.test(v)) {

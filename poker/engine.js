@@ -10,7 +10,15 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  const START_STACK = 1000, NUM = 6;
+  const BASE_STACK = 1000, NUM = 6;
+  // 起始筹码随盲注调整：保持 ~100 个大盲深度（5/10 → 1000，与旧行为完全一致）
+  const BASE_BB = 10, DEPTH_BB = 100;
+  let START_STACK = 1000;
+  function stackForBlinds(bb) {
+    const v = Number(bb);
+    if (!(v > 0)) return BASE_STACK;
+    return Math.max(round5(v * DEPTH_BB), v * 10);
+  }
   const limits = { sb: 5, bb: 10 };
   let SB = limits.sb, BB = limits.bb;
   // 可控牌序（配对比较用）：setDeckSeed(n) 后每手洗牌可复现
@@ -27,6 +35,8 @@
   function setBlinds(sb, bb) {
     if (!(sb > 0) || !(bb > 0) || bb < sb) return false;
     limits.sb = sb; limits.bb = bb; SB = sb; BB = bb;
+    // 买入金额随盲注调整：保持 100 大盲深度
+    START_STACK = stackForBlinds(bb);
     return true;
   }
   const BASE = 15, CATDIV = 759375; // 15^5
@@ -304,6 +314,103 @@
   ];
   const STYLE_BY_KEY = {};
   for (const s of STYLES) STYLE_BY_KEY[s.key] = s;
+
+  // ---------- 游戏模式 ----------
+  // standard：原来的现金局风格（默认，行为与旧版完全一致）
+  // squid   ：血战鱿鱼 —— 只改「打法激进度」，不改规则、不改牌型与权益计算。
+  //           倍数是对风格表各维度的整体缩放（判断/启发式，不是 GTO 输出）。
+  const GAME_MODES = [
+    { key: 'standard', name: '标准德州', desc: '原来的节奏：机器人按风格表打，筹码自动补码。' },
+    { key: 'squid', name: '血战鱿鱼', desc: '血战节奏：机器人整体更凶（加注、诈唬、c-bet 都上调），输光照旧补码继续。' }
+  ];
+  const MODE_TUNE = {
+    standard: { aggr: 1.00, bluff: 1.00, cbet: 1.00, open: 1.00, threeBet: 1.00, polar: 1.00, size: 1.00 },
+    // 血战：加注意愿 +35%、诈唬 +45%、下注尺度 +25%（底池更大、手更短、更像血战）
+    squid: { aggr: 1.35, bluff: 1.45, cbet: 1.18, open: 1.12, threeBet: 1.25, polar: 1.30, size: 1.25 }
+  };
+  // ---------- 血战鱿鱼规则（参考 KPC LIVE Squid Multiplier Cash Game） ----------
+  // 规则出处：KPC LIVE 2026 官方描述「鱿鱼总数 N+3 / 3条2倍、5条3倍、7条4倍」
+  //           + 木头哟解说整理的完整条规（首底池 2 条、分池不给鱼且下一底池 +1、无鱼者付罚款）。
+  // 本实现按用户要求把「一个周期」定为 12 手；KPC 原版是「鱿鱼发完即结算」，
+  // 这里两者都触发：鱿鱼发完 或 满 12 手 → 结算并开启新周期。
+  const SQUID_RULES = {
+    // 周期长度与 KPC LIVE 一致：不按手数，而是「鱿鱼发完即结算」（同 KPC 的 last hand of squid）。
+    // 6 人桌 N+3 = 9 条配额；首底池给 2 条，之后每池 1 条 → 通常 10 手内发完。
+    cycleHands: 0,         // 0 = 不限手数，只由配额耗尽触发（KPC 原版口径）
+    extraPerPlayer: 3,     // 鱿鱼总数 = 人数 + 3（N+3）
+    // 每条鱿鱼单价：按小盲:大盲:鱿鱼 = 1:2:5 定价。
+    // 即 单价 = 小盲 × 5 = 大盲 × 2.5。例：5/10 → 25；10/20 → 50；50/100 → 250。
+    // KPC 实际档位在 1.5–2.5 大盲之间，2.5 落在其上沿。
+    unitBB: 2.5,
+    // 鱿鱼单价相对「小盲」的倍数（1:2:5 里的 5）
+    unitDivisorSB: 5,
+    firstPotSquids: 2,     // 每周期第一个底池给 2 条
+    perPotSquids: 1,       // 其后每个底池 1 条
+    // 倍数阶梯：持有数达到 at 时，该持有者的「每个无鱼者应付额」按 mul 倍计
+    ladder: [
+      { at: 3, mul: 2 },
+      { at: 5, mul: 3 },
+      { at: 7, mul: 4 }
+    ],
+    // 只剩 1 人没有鱿鱼时提前结算（KPC 第26季条规第 5 条）：
+    // 该玩家按「目前已发出的条数」给其他所有持有者结算，周期提前结束。
+    settleOnLastEmpty: true,
+    // 结算口径（默认 perSquid = 每条鱿鱼都要付）：
+    //  'perSquid'  —— 默认：单价 × 倍数 × 持有条数，即「每条鱼各收一次」。
+    //                持有 3 条、单价 200 → 200×2×3 = 1200。
+    //  'perHolder' —— 可选（KPC 原版）：倍数只提高「单价」，每个无鱼者付 单价×倍数 一次。
+    //                持有 3 条 → 200×2 = 400。
+    settleMode: 'perSquid'
+  };
+
+  // 某持有者持有 n 条鱿鱼时的倍数
+  function squidMultiplier(n, rules) {
+    const r = rules || SQUID_RULES;
+    let m = 1;
+    for (const step of r.ladder) if (n >= step.at) m = step.mul;
+    return m;
+  }
+
+  // 本周期鱿鱼配额（N+3）
+  function squidQuota(playerCount, rules) {
+    const r = rules || SQUID_RULES;
+    return Math.max(playerCount + r.extraPerPlayer, playerCount + 1);
+  }
+
+  // 结算：无鱼者向「每个持有者」支付「单价 × 持有者倍数」。
+  // 与 KPC 一致：各付各的（不平摊）；持有者倍数由他自己持有的条数决定（3/5/7 → 2/3/4 倍）。
+  // 返回 rows: { from, to, squids, mul, amount }，以及每人净额。
+  function settleSquids(holdings, unit, rules) {
+    // 合并到完整规则上：调用方可能只传 { settleMode }，直接覆盖会让 ladder 丢失并抛错
+    const r = Object.assign({}, SQUID_RULES, rules || {});
+    const rows = [];
+    const ids = Object.keys(holdings);
+    const holders = ids.filter((id) => holdings[id] > 0);
+    const empty = ids.filter((id) => !(holdings[id] > 0));
+    for (const from of empty) {
+      for (const to of holders) {
+        const n = holdings[to];
+        const mul = squidMultiplier(n, r);
+        // perSquid：单价 × 倍数 × 持有条数（每条鱼各收一次）
+        // perHolder：单价 × 倍数（KPC 原版，倍数只提价不叠加条数）
+        const amount = (r.settleMode === 'perSquid') ? unit * mul * n : unit * mul;
+        rows.push({ from: from, to: to, squids: n, mul: mul, amount: amount, mode: r.settleMode });
+      }
+    }
+    const net = {};
+    ids.forEach((id) => { net[id] = 0; });
+    rows.forEach((x) => { net[x.to] += x.amount; net[x.from] -= x.amount; });
+    return { rows: rows, net: net, holders: holders, empty: empty, settleMode: r.settleMode };
+  }
+
+  // 鱿鱼尺寸 ↔ 大盲：连续映射而不是五档跳跃，盲注换档时尺寸平滑过渡。
+  // scale = 1 + 0.36·log2(bb/10)，夹在 [0.55, 2.20]：bb=5→0.64，10→1.00，20→1.36，50→1.84，100→2.08
+  function squidScale(bb) {
+    const v = Number(bb);
+    if (!(v > 0)) return 1;
+    const s = 1 + 0.36 * (Math.log(v / 10) / Math.LN2);
+    return Math.max(0.55, Math.min(2.20, s));
+  }
   // 风格抽取权重（岩石刻意压低："岩石频次少一点"）
   const STYLE_WEIGHTS = { tag: 0.26, lag: 0.24, bal: 0.20, fish: 0.16, mani: 0.10, rock: 0.04 };
   // 相位长度范围（手）：一段风格持续多少手，然后换挡
@@ -319,14 +426,62 @@
     { maxStack: Infinity, buyIn: 40000 }
   ];
   function buyInFor(maxStack) {
-    for (const t of BUYIN_TIERS) if (maxStack < t.maxStack) return t.buyIn;
-    return START_STACK;
+    // 以当前起始筹码为基准按倍数分档，盲注变了补码自动跟着变。
+    // base=1000 时与旧表逐档等价：<10000→1000，<20000→5000，<40000→10000，<80000→20000，否则 40000
+    const base = START_STACK;
+    if (maxStack < base * 10) return base;
+    if (maxStack < base * 20) return base * 5;
+    if (maxStack < base * 40) return base * 10;
+    if (maxStack < base * 80) return base * 20;
+    return base * 40;
   }
 
   // 极化（超池）下注概率的整体缩放：下调约 1/3
   const POLAR_SCALE = 0.67;
   // 座位 1~5 的主场风格（座位 0 是人类）；只是偏好，不是固定
   const SEAT_STYLE = [null, 'tag', 'lag', 'rock', 'fish', 'mani'];
+
+  // ---------- 自适应权益：阈值附近补算 ----------
+  // 抽样误差按 √n 下降，加次数的收益是亚线性的；而决策是否翻转只取决于
+  // 「权益离阈值多远」。所以先跑低价的首轮，只有当结果落在阈值附近
+  // （可能翻转的窄带）才补算到高精度，平均成本只增加 10–20%。
+  //   near      ：首轮结果距任一阈值的距离小于此值即触发补算
+  //   topIters  ：补算后的目标次数
+  // 返回 { eq, iters }：iters 为实际总抽样次数（便于复盘记录）。
+  const ITER_ADAPT_NEAR = 0.02;
+  const ITER_ADAPT_TOP = 6000;
+  function estimateEquityAdaptive(hole, board, oppSpec, baseIters, thresholds) {
+    const eq0 = estimateEquityRange(hole, board, oppSpec, baseIters);
+    if (!Array.isArray(thresholds) || !thresholds.length) return { eq: eq0, iters: baseIters };
+    let near = false;
+    for (let i = 0; i < thresholds.length; i++) {
+      const t = thresholds[i];
+      if (t > 0 && Math.abs(eq0 - t) < ITER_ADAPT_NEAR) { near = true; break; }
+    }
+    if (!near) return { eq: eq0, iters: baseIters };
+    const extra = Math.max(0, ITER_ADAPT_TOP - baseIters);
+    if (extra <= 0) return { eq: eq0, iters: baseIters };
+    // 合并两轮结果：按抽样次数加权，等价于一次性跑更多次
+    const eq1 = estimateEquityRange(hole, board, oppSpec, extra);
+    const eq = (eq0 * baseIters + eq1 * extra) / ITER_ADAPT_TOP;
+    return { eq, iters: ITER_ADAPT_TOP };
+  }
+
+  // 单对手数量的自适应版本（人类复盘记录用）：逻辑同上，只是抽样函数换成 estimateEquity。
+  function estimateEquityAdaptiveSimple(hole, board, nOpp, baseIters, thresholds) {
+    const eq0 = estimateEquity(hole, board, nOpp, baseIters);
+    if (!Array.isArray(thresholds) || !thresholds.length) return { eq: eq0, iters: baseIters };
+    let near = false;
+    for (let i = 0; i < thresholds.length; i++) {
+      const t = thresholds[i];
+      if (t > 0 && Math.abs(eq0 - t) < ITER_ADAPT_NEAR) { near = true; break; }
+    }
+    if (!near) return { eq: eq0, iters: baseIters };
+    const extra = Math.max(0, ITER_ADAPT_TOP - baseIters);
+    if (extra <= 0) return { eq: eq0, iters: baseIters };
+    const eq1 = estimateEquity(hole, board, nOpp, extra);
+    return { eq: (eq0 * baseIters + eq1 * extra) / ITER_ADAPT_TOP, iters: ITER_ADAPT_TOP };
+  }
 
   // ---------- 按对手行动收窄范围后的权益 ----------
   // oppSpec: [{floor, tries}]；floor = 该对手翻前手牌百分位下限，
@@ -417,12 +572,27 @@
       this.lastAggressor = -1;
       this.lastAggressorPos = '';
       this.sessionNet = 0;    // 人类本场累计输赢（补码不计入）
-      this.equityIters = 220;
+      // 翻后 AI 采样：220 次时 p=0.35 的标准误约 ±3%，会把临界跟注打错。
+      // 提到 600 次（±1.8%）配合阈值带补算，实测单手提价仅 +100ms 左右。
+      this.equityIters = 600;
+      // 翻后 AI 的阈值带补算：220 次的抽样误差约 ±3%（p=0.35 时），
+      // 会把「临界跟注/弃牌」打错。这里给基次数 + 阈值附近补算，
+      // 平均只多花约 20% 采样，但临界决策的抖动直接消失。
+      this.equityAdaptive = true;
       this.buyIn = START_STACK;
       // 风格周期换档开关（批量分析时可关掉）
       this.styleCycling = true;
-      // 人类决策点写进复盘的权益采样次数（实盘 4000；批量模拟可调低）
-      this.humanEquityIters = 4000;
+      // 游戏模式：standard（默认，旧行为）/ squid（血战鱿鱼，只上调激进度）
+      this.gameMode = 'standard';
+      // 本手开局盲注快照（写进手牌记录，便于核对鱿鱼尺寸对应的盲注）
+      this.blindsAtStart = SB + '/' + BB;
+      // ---- 血战鱿鱼周期状态（仅 squid 模式使用）----
+      // 与 KPC 一致：不按手数，配额发完即结算（N+3 条）。
+      this.resetSquidCycle();
+      // 人类决策点写进复盘的权益采样次数（实盘 1500；批量模拟可调低）
+      // 原 4000 次在主线程同步跑 ≈148ms（手机更慢），是「点下去卡一下」的主因；
+      // 1500 次的抽样误差约 ±1.3%，对复盘记录足够。
+      this.humanEquityIters = 1500;
       this.posLabels = {};   // playerId -> 位置名（每手开始时算，全程常显）
       this.recActions = [];  // 本手行动记录
       this.streetName = '';
@@ -455,6 +625,285 @@
       if (changed) this.hooks.log('🎭 ' + p.name + ' 改变了打法');
     }
 
+    // ---------- 血战鱿鱼周期 ----------
+    // 一个周期 = 配额（人数+3）条鱿鱼发完为止；发完即结算，未持有者向每个持有者付罚款。
+    resetSquidCycle() {
+      const n = this.players ? this.players.length : NUM;
+      this.squid = {
+        quota: squidQuota(n),
+        handed: 0,               // 已发出的条数
+        holdings: {},            // playerId -> 条数
+        potNo: 0,                // 本周期第几个底池（1 = 首底池）
+        cycleNo: (this.squid && this.squid.cycleNo ? this.squid.cycleNo : 0),
+        lastSettle: null,        // 上一次结算结果（界面展示用）
+        pendingExtra: 0,         // 分池导致下一次底池多发的条数
+        startStacks: {},         // 周期开始时的筹码快照（用于算本周期牌局输赢）
+        rebuys: {}               // 本周期内新买入/补码的金额（算盈亏时必须扣掉）
+      };
+      if (this.players) this.players.forEach((p) => {
+        this.squid.holdings[p.id] = 0;
+        this.squid.startStacks[p.id] = p.stack;
+        this.squid.rebuys[p.id] = 0;
+      });
+    }
+
+    // 每条鱿鱼单价（分）：KPC 用美元固定值；这里按大盲折算，保证任何盲注档位都同比例
+    squidUnit() {
+      const r = SQUID_RULES;
+      // 小盲:大盲:鱿鱼 = 1:2:5
+      // 标准档位 BB = 2×SB：单价 = SB×5 = BB×2.5，两种算法一致。
+      // 2/5 这类非标准档位（BB = 2.5×SB）无法同时严格满足 1:2:5，
+      // 此时以「大盲×2.5」为准（保持与 BB 的相对关系），并取整到 5 的倍数。
+      const byBB = BB * r.unitBB;              // BB × 2.5
+      const bySB = SB * (r.unitDivisorSB || 5); // SB × 5
+      const raw = (BB === SB * 2) ? bySB : byBB;
+      return Math.max(round5(raw), 1);
+    }
+
+    // 本手是否处于鱿鱼模式
+    squidActive() { return this.gameMode === 'squid' && !!this.squid; }
+
+    // 重新对齐周期基准（用于「还没开过牌就把筹码设成新起始值」的情况）：
+    // 只更新 startStacks / 清零 rebuys，不动已发鱿鱼计数。
+    resyncCycleBaseline() {
+      if (!this.squid) return;
+      this.players.forEach((p) => {
+        this.squid.startStacks[p.id] = p.stack;
+        this.squid.rebuys[p.id] = 0;
+      });
+    }
+
+    // 盲注换档时按比例重算桌面筹码：保持有效深度，不让人在 50/100 下只剩 10BB。
+    // 只在两手之间调用（pot 应为 0）。返回缩放因子，未变化返回 1。
+    rescaleForBlinds(oldBB, newBB) {
+      const a = Number(oldBB), b = Number(newBB);
+      if (!(a > 0) || !(b > 0) || a === b) return 1;
+      const f = b / a;
+      const scale = (v) => Math.max(0, Math.round(v * f / 5) * 5);
+      this.players.forEach((p) => {
+        p.stack = scale(p.stack);
+        if (typeof p.won === 'number') p.won = scale(p.won);
+      });
+      if (typeof this.sessionNet === 'number') this.sessionNet = scale(this.sessionNet);
+      // 周期基准必须同步缩放：否则「筹码×10、基准不变」会让每个人凭空 +9 倍，
+      // 结算时所有人都显示为正数（真实 bug）。
+      if (this.squid) {
+        if (this.squid.startStacks) {
+          Object.keys(this.squid.startStacks).forEach((id) => {
+            this.squid.startStacks[id] = scale(this.squid.startStacks[id]);
+          });
+        }
+        if (this.squid.rebuys) {
+          Object.keys(this.squid.rebuys).forEach((id) => {
+            this.squid.rebuys[id] = scale(this.squid.rebuys[id]);
+          });
+        }
+      }
+      if (typeof this.stackStart !== 'undefined' && Array.isArray(this.stackStart)) {
+        this.stackStart = this.stackStart.map(scale);
+      }
+      this.pot = 0;
+      this.hooks.log('💱 盲注 ' + a + ' → ' + b + '：桌面筹码 ×' + f.toFixed(2) +
+        '（起始 ' + START_STACK + '，约 ' + Math.round(START_STACK / b) + ' 大盲）');
+      this.hooks.render();
+      return f;
+    }
+
+    // 结算口径：'perSquid'（默认，单价×倍数×条数）或 'perHolder'（KPC 原版）
+    setSquidSettleMode(mode) {
+      this.squidSettleMode = (mode === 'perHolder') ? 'perHolder' : 'perSquid';
+      return this.squidSettleMode;
+    }
+
+    // ---------- 鱿鱼价值换算成筹码 ----------
+    // 赢下底池 = 多拿鱿鱼。鱿鱼本身值钱，且「有没有鱼」和「已有几条」价值完全不同：
+    //  · 没鱼的人赢一条 → 免掉自己结算时付给所有持有者的钱（往往最贵）；
+    //  · 已有 n 条的赢一条 → 边际收入 = 预计无鱼人数 × (应收(n+1) − 应收(n))；
+    //    3/5/7 条跨过倍数档时，这一条的价值会跳升。
+    // 返回值加到「有效底池」里参与赔率/EV 计算；standard 模式恒为 0（零偏差）。
+    squidEvBonus(p) {
+      if (this.gameMode !== 'squid' || !this.squid) return 0;
+      const sq = this.squid;
+      if (!(sq.quota > 0)) return 0;
+      if (sq.handed >= sq.quota) return 0;          // 配额已发完，再赢也没有鱼
+      const unit = this.squidUnit();
+      const mode = this.squidSettleMode || SQUID_RULES.settleMode;
+      const recv = (k) => {
+        if (!(k > 0)) return 0;
+        const m = squidMultiplier(k);
+        return mode === 'perSquid' ? unit * m * k : unit * m;
+      };
+      const mine = sq.holdings[p.id] || 0;
+      const holders = this.players.filter((q) => (sq.holdings[q.id] || 0) > 0);
+      const empties = this.players.filter((q) => q.stack > 0 && !(sq.holdings[q.id] > 0));
+      const expectedEmpty = Math.max(1, empties.length);
+      // 多拿一条带来的边际收入（跨倍数档时跳升）
+      const gain = expectedEmpty * (recv(mine + 1) - recv(mine));
+      // 目前无鱼：赢下这条还能免掉自己原本要付的罚款（按 50% 折算，因为不保证结算时还有鱼）
+      let saved = 0;
+      if (mine === 0) {
+        holders.forEach((q) => { saved += recv(sq.holdings[q.id] || 0); });
+        saved *= 0.5;
+      }
+      const left = Math.max(0, sq.quota - sq.handed);
+      const urgency = left <= 2 ? 1.2 : 1.0;        // 快结算了，这一条更关键
+      // 上限：不超过底池的 3 倍（避免小底池里为了鱿鱼乱跟），也不超过 40% 筹码
+      const potCap = Math.max(this.pot * 3, BB * 10);
+      return Math.max(0, Math.min((gain + saved) * urgency, potCap, Math.max(0, p.stack) * 0.40));
+    }
+
+    // 一手的赢家获得鱿鱼。返回 { awarded, entries } 供日志与界面使用。
+    // 规则要点：
+    //  · 周期第一个底池 → 2 条；其后每个底池 1 条（KPC「首底池直接给两条」）
+    //  · 分池（多人平分同一底池）→ 不发鱿鱼，且下一个底池 +1 条
+    //  · 配额发完 → 立即结算
+    awardSquids(winners, tie) {
+      if (!this.squidActive()) return null;
+      const sq = this.squid;
+      sq.potNo++;
+      if (tie) {
+        sq.pendingExtra++;
+        this.hooks.log('🦑 底池平分 → 本底池不发鱿鱼，下一底池 +1 条');
+        return { awarded: 0, entries: [], tie: true };
+      }
+      if (!winners || !winners.length) return { awarded: 0, entries: [] };
+      let want = (sq.potNo === 1 ? SQUID_RULES.firstPotSquids : SQUID_RULES.perPotSquids) + sq.pendingExtra;
+      want = Math.min(want, Math.max(0, sq.quota - sq.handed));
+      if (want <= 0) return { awarded: 0, entries: [] };
+      sq.pendingExtra = 0;
+      // 赢家可能不止一个（边池不同赢家）：按顺序分配，尽量均摊
+      const entries = [];
+      for (let i = 0; i < want; i++) {
+        const w = winners[i % winners.length];
+        sq.holdings[w.id] = (sq.holdings[w.id] || 0) + 1;
+        sq.handed++;
+        entries.push({ id: w.id, name: w.name, total: sq.holdings[w.id] });
+      }
+      const who = entries.map((e) => e.name + ' ×' + e.total).join('、');
+      this.hooks.log('🦑 ' + who + '（周期 ' + sq.handed + '/' + sq.quota + ' 条）');
+      return { awarded: want, entries: entries };
+    }
+
+    // 结算：未持有者向每个持有者支付 单价 × 持有者倍数。返回结算明细。
+    settleSquidCycle() {
+      if (!this.squidActive()) return null;
+      const sq = this.squid;
+      const unit = this.squidUnit();
+      // 必须合并到完整规则上：只传 { settleMode } 会让 lad(d)er 丢失，squidMultiplier 直接抛错
+      const res = settleSquids(sq.holdings, unit, Object.assign({}, SQUID_RULES, {
+        settleMode: this.squidSettleMode || SQUID_RULES.settleMode
+      }));
+      // 本周期纯牌局输赢（不含鱿鱼罚款）：结算前的筹码 - 周期开始时的筹码
+      res.pokerNet = {};
+      res.rebuys = Object.assign({}, sq.rebuys || {});
+      this.players.forEach((p) => {
+        const st = (sq.startStacks && sq.startStacks[p.id] != null) ? sq.startStacks[p.id] : p.stack;
+        const inj = (sq.rebuys && sq.rebuys[p.id]) || 0;
+        // 必须扣掉本周期补码：否则「新买入」会被算成赢的钱
+        res.pokerNet[p.id] = p.stack - st - inj;
+      });
+      res.penaltyNet = Object.assign({}, res.net);   // 罚款净额
+      res.totalNet = {};
+      this.players.forEach((p) => {
+        res.totalNet[p.id] = (res.pokerNet[p.id] || 0) + (res.penaltyNet[p.id] || 0);
+      });
+      res.startStacks = Object.assign({}, sq.startStacks);
+      // 自检：牌局盈亏必须零和（补码、盲注缩放都已扣除）。不为 0 说明有未记账的注入。
+      const sumPoker = Object.keys(res.pokerNet).reduce((a, id) => a + res.pokerNet[id], 0);
+      if (sumPoker !== 0) {
+        this.hooks.log('⚠️ 周期牌局盈亏之和 = ' + sumPoker + '（应为 0，可能有未记账的筹码注入）');
+      }
+      res.unit = unit;
+      res.cycleNo = sq.cycleNo;
+      res.quota = sq.quota;
+      // 付款不能把筹码打到负数：不足者按余额封顶，差额记入 shortfall（界面提示）。
+      // 收款方仍按「应收额」入账的差值由 shortfall 抵消，保证总量守恒。
+      const shortfall = {};
+      let shortTotal = 0;
+      this.players.forEach((p) => {
+        const d = res.net[p.id] || 0;
+        if (d >= 0) return;
+        const owe = -d;
+        const pay = Math.min(owe, Math.max(0, p.stack));
+        if (pay < owe) { shortfall[p.id] = owe - pay; shortTotal += owe - pay; }
+      });
+      res.shortfall = shortfall;
+      res.shortTotal = shortTotal;
+      if (shortTotal > 0) {
+        // 关键：付款方只扣「实际付得出的部分」，收款方按比例分这笔钱。
+        // 如果扣全额、收款方却按比例收，中间差额会凭空消失（曾实测少 80 分）。
+        const holdersTotal = res.holders.reduce((a, id) => a + (res.net[id] || 0), 0);
+        const paidTotal = holdersTotal - shortTotal;             // 实际收到的总额
+        const scale = holdersTotal > 0 ? paidTotal / holdersTotal : 0;
+        let given = 0, got = 0;
+        this.players.forEach((p) => {
+          const d = res.net[p.id] || 0;
+          if (!d) return;
+          if (d > 0) {
+            const actual = Math.floor(d * scale);
+            got += actual;
+            p.stack += actual;
+            if (p.human) this.sessionNet = (this.sessionNet || 0) + actual;
+          } else {
+            const pay = Math.min(-d, Math.max(0, p.stack));
+            given += pay;
+            p.stack -= pay;
+            if (p.human) this.sessionNet = (this.sessionNet || 0) + (-pay);
+          }
+        });
+        // 取整余数补给最大持有者，保证「付出去的 = 收到的」
+        const diff = given - got;
+        if (diff > 0 && res.holders.length) {
+          const top = this.players.reduce((a, b) => (b.stack > a.stack ? b : a));
+          top.stack += diff;
+          if (top.human) this.sessionNet = (this.sessionNet || 0) + diff;
+        }
+        this.hooks.log('⚠️ 有 ' + Object.keys(shortfall).length + ' 人筹码不足，按余额结算（欠付 ' + shortTotal + ' 分）');
+      } else {
+        this.players.forEach((p) => {
+          const d = res.net[p.id] || 0;
+          if (!d) return;
+          p.stack += d;
+          if (p.human) this.sessionNet = (this.sessionNet || 0) + d;
+        });
+      }
+      this.hooks.log('🦑 周期结算（第 ' + sq.cycleNo + ' 轮）：单价 ' + unit + ' 分/条；' +
+        res.rows.length + ' 笔支付，总额 ' + res.rows.reduce((a, x) => a + x.amount, 0) + ' 分');
+      res.holdings = Object.assign({}, sq.holdings);
+      res.handed = sq.handed;
+      res.potNo = sq.potNo;
+      res.pokerNet = res.pokerNet || {};
+      res.penaltyNet = res.penaltyNet || {};
+      res.totalNet = res.totalNet || {};
+      sq.lastSettle = res;
+      sq.cycleNo++;
+      // 开启新周期（保留 cycleNo 与 lastSettle 供界面展示）
+      const keepSettle = res, keepNo = sq.cycleNo;
+      this.resetSquidCycle();
+      this.squid.cycleNo = keepNo;
+      this.squid.lastSettle = keepSettle;
+      return res;
+    }
+
+    // 模式缩放后的有效风格：standard 各倍数都是 1，返回原对象（旧行为逐字节一致）
+    effStyle(p) {
+      const base = p.style || STYLES[0];
+      const t = MODE_TUNE[this.gameMode] || MODE_TUNE.standard;
+      if (t.aggr === 1 && t.bluff === 1 && t.cbet === 1 && t.open === 1 && t.threeBet === 1 &&
+          t.polar === 1 && (t.size || 1) === 1) return base;
+      return {
+        key: base.key, name: base.name,
+        open: base.open * t.open,
+        threeBet: base.threeBet * t.threeBet,
+        cbet: base.cbet * t.cbet,
+        bluff: base.bluff * t.bluff,
+        aggr: base.aggr * t.aggr,
+        callWide: base.callWide,
+        polar: base.polar * t.polar,
+        size: (t.size || 1)
+      };
+    }
+
     nextActive(i) {
       let j = (i + 1) % NUM, g = 0;
       while (!this.players[j].active && g++ < NUM) j = (j + 1) % NUM;
@@ -475,18 +924,30 @@
     // ---------- 存档 / 读档（用于刷新页面后续打）----------
     saveState() {
       return {
-        v: 1,
+        v: 2,
         handNo: this.handNo,
         button: this.button,
         stacks: this.players.map(p => p.stack),
         sessionNet: this.sessionNet || 0,
         profiles: this.profiles || {},
+        // 血战鱿鱼周期必须一起存：否则刷新后基准回到默认值，
+        // 实际筹码却是几万 → 结算时每个人都显示巨额盈利（真实 bug）。
+        squid: this.squid ? {
+          quota: this.squid.quota,
+          handed: this.squid.handed,
+          holdings: Object.assign({}, this.squid.holdings),
+          potNo: this.squid.potNo,
+          cycleNo: this.squid.cycleNo,
+          pendingExtra: this.squid.pendingExtra,
+          startStacks: Object.assign({}, this.squid.startStacks),
+          rebuys: Object.assign({}, this.squid.rebuys)
+        } : null,
         at: Date.now()
       };
     }
 
     loadState(s) {
-      if (!s || s.v !== 1) return false;
+      if (!s || (s.v !== 1 && s.v !== 2)) return false;
       if (!Array.isArray(s.stacks) || s.stacks.length !== this.players.length) return false;
       const handNo = Math.floor(Number(s.handNo));
       if (!Number.isFinite(handNo) || handNo <= 0) return false;
@@ -505,6 +966,42 @@
       });
       this.pot = 0; this.community = []; this.currentBet = 0; this.minRaise = BB;
       this.busy = false; this.turnId = -1; this.posLabels = {}; this.recActions = [];
+      this.resetSquidCycle();
+      const sq = s.squid;
+      if (sq && typeof sq === 'object') {
+        // 恢复周期：基准也要回到存档值，才能让「本轮合计」继续正确
+        if (Number.isFinite(Number(sq.quota)) && sq.quota > 0) this.squid.quota = Math.floor(Number(sq.quota));
+        if (Number.isFinite(Number(sq.handed)) && sq.handed >= 0) this.squid.handed = Math.floor(Number(sq.handed));
+        if (Number.isFinite(Number(sq.potNo)) && sq.potNo >= 0) this.squid.potNo = Math.floor(Number(sq.potNo));
+        if (Number.isFinite(Number(sq.cycleNo)) && sq.cycleNo >= 0) this.squid.cycleNo = Math.floor(Number(sq.cycleNo));
+        if (Number.isFinite(Number(sq.pendingExtra)) && sq.pendingExtra >= 0) this.squid.pendingExtra = Math.floor(Number(sq.pendingExtra));
+        if (sq.holdings && typeof sq.holdings === 'object') {
+          this.players.forEach((p) => {
+            const v = Math.floor(Number(sq.holdings[p.id]));
+            this.squid.holdings[p.id] = Number.isFinite(v) && v > 0 ? v : 0;
+          });
+        }
+        if (sq.startStacks && typeof sq.startStacks === 'object') {
+          this.players.forEach((p) => {
+            const v = Number(sq.startStacks[p.id]);
+            if (Number.isFinite(v) && v >= 0) this.squid.startStacks[p.id] = v;
+            else this.squid.startStacks[p.id] = p.stack;   // 缺失就对齐当前筹码，避免虚增
+          });
+        } else {
+          this.resyncCycleBaseline();
+        }
+        if (sq.rebuys && typeof sq.rebuys === 'object') {
+          this.players.forEach((p) => {
+            const v = Number(sq.rebuys[p.id]);
+            this.squid.rebuys[p.id] = Number.isFinite(v) && v > 0 ? v : 0;
+          });
+        } else {
+          this.players.forEach((p) => { this.squid.rebuys[p.id] = 0; });
+        }
+      } else {
+        // 旧存档（v1，没有周期数据）：把基准对齐到恢复后的筹码，绝不虚增
+        this.resyncCycleBaseline();
+      }
       return true;
     }
 
@@ -516,7 +1013,10 @@
       this.profiles = {};
       this.button = -1; this.handNo = 0; this.pot = 0; this.community = [];
       this.currentBet = 0; this.minRaise = BB; this.busy = false; this.turnId = -1;
+      this.squid = null;
+      this.resetSquidCycle();
       this.hooks.log('🔄 牌局已重置：所有人回到 1000 分');
+      if (this.squidActive()) this.hooks.log('🦑 新周期：配额 ' + this.squid.quota + ' 条，单价 ' + this.squidUnit() + ' 分/条');
       this.hooks.render();
     }
 
@@ -531,6 +1031,8 @@
       if (!p) return;
       const amt = amount || this.currentBuyIn();
       p.stack += amt;
+      // 本周期内补码 = 外部注入，算周期盈亏时要扣掉（否则会当成赢的钱）
+      if (this.squid && this.squid.rebuys) this.squid.rebuys[p.id] = (this.squid.rebuys[p.id] || 0) + amt;
       if (p.human) this.sessionNet = (this.sessionNet || 0) - amt;
       this.hooks.log('💰 ' + p.name + ' 补充 ' + amt + ' 分 → ' + p.stack);
       this.hooks.render();
@@ -746,6 +1248,11 @@
           p.rangeFloor = Math.max(p.rangeFloor, 0.68);
         } else {
           p.postAggro += 1;
+          // 翻后加注同样是对范围的强力收窄：一次加注≈顶部一手牌，
+          // 两次加注（本例老张翻牌、转牌各加一次）已基本排除空气牌。
+          // 不这样做，教学引擎会以为对手还是「top45%」，把三条的处境估得过于乐观。
+          const bump = p.postAggro >= 2 ? 0.28 : 0.15;
+          p.rangeFloor = Math.max(p.rangeFloor, Math.min(0.90, 0.55 + bump));
         }
         this.players.forEach(o => { if (o !== p && o.active && !o.allIn) o.acted = false; });
         this.hooks.log('🔥 ' + p.name + ' ' + p.lastAction + (p.allIn ? '（全下）' : ''));
@@ -762,11 +1269,13 @@
 
     // ---------- 翻前：位置分档 + 极化 3bet/4bet + 4bet 上限 ----------
     botPreflop(p, toCall) {
-      const st = p.style || STYLES[0];
+      const st = this.effStyle(p);
       const pos = this.posLabels[p.id] || '中间 MP';
       const cls = handClass(p.hole);
       const raises = this.pfRaises || 0;
-      const potOdds = toCall > 0 ? toCall / (this.pot + toCall) : 0;
+      // 鱿鱼模式：翻前收池也能拿鱼，把鱿鱼价值并进有效底池（standard 模式恒为 0）
+      const sqPre = this.squidEvBonus(p);
+      const potOdds = toCall > 0 ? toCall / (this.pot + sqPre + toCall) : 0;
       const effBB = p.stack / BB;
       const opp = Math.max(1, this.activeCount() - 1);
       const r = Math.random();
@@ -809,6 +1318,10 @@
         const ip = (pos === '庄家 D' || pos === '后位 CO');
         const size3 = () => round5(clamp(this.currentBet * (ip ? 3 : 4), this.currentBet * 2.5, p.bet + p.stack));
         if (toCall <= 0) return mk('check', 0, '过牌');
+        // 短码（≤4BB）：跟注的相对成本很小，按赔率跟，不再看范围表
+        if (p.stack <= BB * 4 && potOdds <= 0.25) {
+          return mk('call', 0, '跟注（短码·赔率 ' + Math.round(potOdds * 100) + '%）');
+        }
         const opp3 = raiser ? raiser.threeBetFreq : 0.08;
         const maniac = (loose > 0.9) || (raiser && raiser.vpip > 0.60) || opp3 > 0.20;
         const wideValue = maniac || loose > 0.6 || (raiser && raiser.vpip > 0.45);
@@ -858,21 +1371,51 @@
         return mk('raise', p.bet + p.stack, '4bet 全下（诈唬·极化）');
       }
       if (toCall <= 0) return mk('check', 0, '过牌');
-      if (potOdds <= 0.20 && PF_CALL_3BET.has(cls) && toCall <= p.stack * 0.35) return mk('call', 0, '跟注 3bet（赔率）');
+      // 短码：底池赔率合适就跟；不再因为「占剩余筹码比例高」而弃牌
+      if (p.stack <= BB * 4 && potOdds <= 0.25) {
+        return mk('call', 0, '跟注（短码·赔率 ' + Math.round(potOdds * 100) + '%）');
+      }
+      // 跟注 3bet：手牌越强，能接受的底池赔率越高（旧代码写死 ≤20%，而 3bet 底池赔率
+      // 恒在 30–45%，导致这套防守范围从未被用过 → 跟注率 0%）。
+      // 同时按对手 3bet 频率加宽：对手越爱 3bet，我们防守越宽。
+      const strength = preflopPercentile(p.hole);
+      const oppThreeBet = raiser ? (raiser.threeBetFreq || 0.08) : 0.08;
+      const oppAggro = Math.min(0.10, Math.max(0, oppThreeBet - 0.08) * 0.6);
+      const callCap = 0.20 + 0.26 * strength + oppAggro;
+      if (PF_CALL_3BET.has(cls) && potOdds <= callCap) {
+        return mk('call', 0, '跟注 3bet（' + cls + '·赔率 ' + (potOdds * 100).toFixed(0) +
+          '% ≤ ' + (callCap * 100).toFixed(0) + '%）');
+      }
       return mk('fold', 0, '弃牌（对 3bet 范围外）');
     }
 
     // ---------- 翻后：范围权益 + 极化尺度 + 决策原因 ----------
     botPostflop(p, toCall) {
-      const st = p.style || STYLES[0];
+      const st = this.effStyle(p);
       const opps = this.players.filter(o => o.active && o.id !== p.id);
       const specs = opps.map(o => ({
         floor: o.rangeFloor || 0,
         tries: 1 + Math.min(2, o.postAggro || 0)
       }));
-      const eq = estimateEquityRange(p.hole, this.community, specs, this.equityIters);
+      // 翻后 AI：基次数 + 阈值带补算。只针对「决定当前动作的那几个阈值」，
+      // 不能把所有可能门槛都列进去 —— 那样几乎每手都触发，成本翻倍。
+      // 真正决定动作的：面对下注 → 底池赔率；无人下注 → 价值尺度门槛。
+      const pot0 = Math.max(this.pot, BB);
+      const sqBonus0 = this.squidEvBonus(p);
+      const potEff0 = pot0 + sqBonus0;
+      const potOdds0 = toCall > 0 ? toCall / (potEff0 + toCall) : 0;
+      const aiThresholds = toCall > 0
+        ? [potOdds0, potOdds0 + 0.02]
+        : [0.55, 0.72];
+      const aiEq = this.equityAdaptive
+        ? estimateEquityAdaptive(p.hole, this.community, specs, this.equityIters, aiThresholds)
+        : { eq: estimateEquityRange(p.hole, this.community, specs, this.equityIters), iters: this.equityIters };
+      const eq = aiEq.eq;
       const pot = Math.max(this.pot, BB);
-      const potOdds = toCall > 0 ? toCall / (pot + toCall) : 0;
+      // 鱿鱼模式：赢下这个底池还能拿到鱿鱼，把它的价值并进有效底池
+      const sqBonus = this.squidEvBonus(p);
+      const potEff = pot + sqBonus;
+      const potOdds = toCall > 0 ? toCall / (potEff + toCall) : 0;
       const street = this.community.length;          // 3=翻牌 4=转牌 5=河牌
       const nOpp = Math.max(1, opps.length);
       const r = Math.random();
@@ -899,16 +1442,18 @@
 
       const polar = clamp(st.polar * POLAR_SCALE, 0, 0.85);
       // 混合尺度：同一牌力随机在小/标准/超池之间切换，避免被读尺度
+      // 尺度倍数：standard=1（与旧版逐字节一致）；血战鱿鱼放大到 1.25
+      const sMul = st.size || 1;
       const sizeFor = (kind) => {
         const roll = Math.random();
-        if (kind === 'small') return round5(clamp(0.33 * pot, BB, p.stack));
-        if (kind === 'over') return round5(clamp(1.25 * pot, BB, p.stack));
+        if (kind === 'small') return round5(clamp(0.33 * sMul * pot, BB, p.stack));
+        if (kind === 'over') return round5(clamp(1.25 * sMul * pot, BB, p.stack));
         if (kind === 'bluff') {
           const f = roll < 0.50 ? 0.33 : (roll < 0.80 ? 0.66 : 1.25);
-          return round5(clamp(f * pot, BB, p.stack));
+          return round5(clamp(f * sMul * pot, BB, p.stack));
         }
         const f = roll < 0.60 ? (0.60 + 0.15 * Math.random()) : (roll < 0.85 ? 0.33 : 1.25);
-        return round5(clamp(f * pot, BB, p.stack));
+        return round5(clamp(f * sMul * pot, BB, p.stack));
       };
       const tend = this.tableTendency(p);
       const focus = (opps.length === 1) ? this.statsOf(opps[0].id) : null;
@@ -944,7 +1489,7 @@
       if (toCall === 0) {
         if (eq > 0.72 - 0.14 * trap && p.stack > BB) {
           const size = (useVpip > 0.42)
-            ? round5(clamp((0.85 + 0.15 * Math.random()) * pot, BB, p.stack))
+            ? round5(clamp((0.85 + 0.15 * Math.random()) * sMul * pot, BB, p.stack))
             : sizeFor('value');
           return mk('raise', p.bet + size, '价值下注（' + made + '·权益 ' + Math.round(eq * 100) + '%·' +
             Math.round(100 * size / pot) + '% 池·混合尺度' + (multi ? '·多人池' : '') + '）');
@@ -967,8 +1512,8 @@
             adv * 0.60 - (multi ? 0.18 * mT : 0), 0, 0.95);
           if (r < cbetFreq) {
             const size = tex.wet
-              ? round5(clamp((0.60 + 0.20 * Math.random()) * pot, BB, p.stack))
-              : round5(clamp((0.33 + 0.17 * Math.random()) * pot, BB, p.stack));
+              ? round5(clamp((0.60 + 0.20 * Math.random()) * sMul * pot, BB, p.stack))
+              : round5(clamp((0.33 + 0.17 * Math.random()) * sMul * pot, BB, p.stack));
             return mk('raise', p.bet + size, 'c-bet（' + (tex.wet ? '湿面' : '干面') + ' ' +
               Math.round(100 * size / pot) + '% 池·对手弃牌 ' + Math.round(useFold * 100) + '%）');
           }
@@ -995,8 +1540,10 @@
         }
       }
       // 面对下注
-      if (commit >= 0.90 && eq < 0.62 && !draw.flush && !draw.straight) {
-        return mk('fold', 0, '弃牌（面对全下·权益不足）');
+      // 面对全下：只比「权益 vs 底池赔率」。旧写法用固定 62% 门槛，
+      // 短码时 commit 必然≈1，会把 40%+ 权益的牌也弃掉（赔率只有 5% 也不跟）。
+      if (commit >= 0.90 && !draw.flush && !draw.straight && eq < potOdds + 0.02) {
+        return mk('fold', 0, '弃牌（全下·权益 ' + Math.round(eq * 100) + '% < 赔率 ' + Math.round(potOdds * 100) + '%）');
       }
       if (eq > 0.80 && p.stack > toCall && Math.random() < 0.70 * st.aggr) {
         const inc = Math.max(this.minRaise, round5((Math.random() < polar ? 1.2 : 0.85) * pot));
@@ -1046,10 +1593,14 @@
           let dec = null;
           if (p.human) {
             const opp = Math.max(1, this.activeCount() - 1);
-            const eq = estimateEquity(p.hole, this.community, opp, this.humanEquityIters);
             const potOdds = toCall > 0 ? toCall / (this.pot + toCall) : 0;
+            // 复盘记录同样走阈值带补算：默认 1500 次，若权益贴近赔率则补到 6000，
+            // 让归档的复盘数字在真正关键的临界手上也是稳的。
+            const hEq = this.equityAdaptive
+              ? estimateEquityAdaptiveSimple(p.hole, this.community, opp, this.humanEquityIters, [potOdds])
+              : { eq: estimateEquity(p.hole, this.community, opp, this.humanEquityIters), iters: this.humanEquityIters };
             dec = await this.hooks.awaitHuman(p, toCall, this);
-            if (dec) { dec._eq = eq; dec._potOdds = potOdds; dec._opp = opp; }
+            if (dec) { dec._eq = hEq.eq; dec._potOdds = potOdds; dec._opp = opp; }
           } else {
             await this.hooks.delay(250 + Math.random() * 550);
             dec = this.botDecide(p, toCall);
@@ -1103,7 +1654,7 @@
       if (alive.length === 1) {
         const w = alive[0];
         w.stack += this.pot; w.won += this.pot;
-        results.push({ name: w.name, amount: this.pot, label: '无人跟注' });
+        results.push({ name: w.name, amount: this.pot, label: '无人跟注', ids: [w.id] });
         this.hooks.log('🏆 ' + w.name + ' 赢得 ' + this.pot + '（其余弃牌）');
       } else {
         const pots = this.buildPots();
@@ -1122,10 +1673,44 @@
             w.stack += g; w.won += g;
           });
           const hn = handName(best);
-          results.push({ name: winners.map(w => w.name).join('、'), amount: pot.amount, label: pots.length > 1 ? '边池 ' + (pi + 1) + ' · ' + hn : hn });
+          results.push({
+            name: winners.map(w => w.name).join('、'), amount: pot.amount,
+            label: pots.length > 1 ? '边池 ' + (pi + 1) + ' · ' + hn : hn,
+            ids: winners.map(w => w.id),
+            tie: winners.length > 1
+          });
           this.hooks.log('🏆 ' + winners.map(w => w.name).join('、') + ' 赢得 ' + pot.amount + (pots.length > 1 ? '（边池' + (pi + 1) + '）' : '') + ' — ' + hn);
         });
       }
+      // ---- 血战鱿鱼：本手发放 + 配额发完即结算 ----
+      let squidAward = null, squidSettle = null, squidSnap = null;
+      if (this.squidActive()) {
+        const winIds = [];
+        results.forEach((r) => { if (r.ids) r.ids.forEach((id) => { if (winIds.indexOf(id) < 0) winIds.push(id); }); });
+        const winPlayers = winIds.map((id) => this.players[id]).filter(Boolean);
+        const tie = results.some((r) => r.tie);
+        squidAward = this.awardSquids(winPlayers, tie);
+        // 注意：必须按「全桌玩家」统计，不能用 p.active —— 那是本手的弃牌状态，
+        // 用它会把弃牌的人误算成「已获得鱿鱼」，导致只剩 1 人无鱼时立刻误结算。
+        const emptyLeft = this.players.filter((p) => p.stack > 0 && !(this.squid.holdings[p.id] > 0));
+        const quotaOut = this.squid.handed >= this.squid.quota;
+        const lastEmpty = SQUID_RULES.settleOnLastEmpty && this.squid.handed > 0 && emptyLeft.length === 1;
+        if (quotaOut || lastEmpty) {
+          if (lastEmpty && !quotaOut) {
+            this.hooks.log('🦑 只剩 ' + emptyLeft[0].name + ' 没有鱿鱼 → 提前结算');
+          }
+          squidSettle = this.settleSquidCycle();
+        }
+        // 快照必须在 settle 重置周期之前抓（否则记录里永远是新周期的 0/9）
+        squidSnap = {
+          holdings: Object.assign({}, squidSettle ? squidSettle.holdings : this.squid.holdings),
+          handed: squidSettle ? squidSettle.handed : this.squid.handed,
+          quota: this.squid.quota,
+          potNo: squidSettle ? squidSettle.potNo : this.squid.potNo,
+          cycleNo: squidSettle ? squidSettle.cycleNo : this.squid.cycleNo
+        };
+      }
+
       // 摊牌：为所有有 5 张公共牌的手算牌型名
       for (const p of this.players) {
         if (p.hole.length === 2 && this.community.length === 5) {
@@ -1147,6 +1732,7 @@
         board: this.community.map(cardStr),
         potTotal: this.lastPot,
         blinds: SB + '/' + BB,
+        mode: this.gameMode || 'standard',
         players: this.players.map(p => ({
           id: p.id, name: p.name, human: !!p.human,
           pos: this.posLabels[p.id] || '',
@@ -1158,7 +1744,16 @@
           won: p.won, handName: p.handName || ''
         })),
         actions: this.recActions.slice(),
-        results: results
+        results: results,
+        squid: (this.squidActive() && squidSnap) ? {
+          award: squidAward,
+          holdings: squidSnap.holdings,
+          handed: squidSnap.handed,
+          quota: squidSnap.quota,
+          potNo: squidSnap.potNo,
+          cycleNo: squidSnap.cycleNo,
+          settle: squidSettle
+        } : null
       };
       this.updateProfiles(this.recActions, this.players);
       rec.profiles = this.profilesSnapshot();
@@ -1195,6 +1790,7 @@
       for (const p of this.players) {
         if (!p.human && p.stack < BB) {
           p.stack += this.buyIn;
+          if (this.squid && this.squid.rebuys) this.squid.rebuys[p.id] = (this.squid.rebuys[p.id] || 0) + this.buyIn;
           this.hooks.log('🤖 ' + p.name + ' 自动买入 ' + this.buyIn + ' → ' + p.stack);
         }
       }
@@ -1207,6 +1803,7 @@
         return false;
       }
       this.handNo++;
+      this.blindsAtStart = SB + '/' + BB;
       this.community = []; this.pot = 0; this.currentBet = 0; this.minRaise = BB;
       this.players.forEach(p => {
         p.hole = []; p.bet = 0; p.committed = 0; p.folded = false; p.allIn = false;
@@ -1256,9 +1853,16 @@
   }
 
   return {
-    PokerGame, estimateEquity, estimateEquityRange, preflopPercentile, preflopScore, score7, score5, handName, cardStr,
-    SB, BB, limits, setBlinds, START_STACK, NUM, HAND_NAMES, STYLES, PF_OPEN, PF_3BET, PF_CALL_VS_RAISE, STYLE_WEIGHTS, PHASE_MIN, PHASE_MAX,
+    PokerGame, estimateEquity, estimateEquityRange, estimateEquityAdaptive, estimateEquityAdaptiveSimple,
+    preflopPercentile, preflopScore, score7, score5, handName, cardStr,
+    SB, BB, limits, setBlinds, BASE_STACK, stackForBlinds, NUM,
+    handClass, expandRange, PF_4BET_VALUE, PF_CALL_3BET, PF_3BET_VALUE,
+    // START_STACK 会随盲注变化，导出必须用 getter 取实时值（普通属性会冻在加载时）
+    get START_STACK() { return START_STACK; },
+    startStack: () => START_STACK, HAND_NAMES, STYLES, PF_OPEN, PF_3BET, PF_CALL_VS_RAISE, STYLE_WEIGHTS, PHASE_MIN, PHASE_MAX,
     BUYIN_TIERS, buyInFor, TUNE, setDeckSeed,
+    GAME_MODES, MODE_TUNE, squidScale,
+    SQUID_RULES, squidMultiplier, squidQuota, settleSquids,
     PLAYER_NAMES: ['你', '老张', '小李', '阿May', '老K', '阿豪']
   };
 });

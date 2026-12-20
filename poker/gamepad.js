@@ -134,6 +134,16 @@
 
   let wasOverlay = false;
 
+  // 没接手柄时降频轮询（原先 60fps 空转，即使不玩手柄也持续占 CPU）
+  const IDLE_MS = 1000;
+  let idleTimer = null;
+
+  function hasPad() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    for (let i = 0; i < pads.length; i++) { if (pads[i] && pads[i].connected) return pads[i]; }
+    return null;
+  }
+
   function loop() {
     // 弹层刚出现时，自动聚焦第一个按钮（否则第一次按方向会跳过它）
     const shownNow = overlayShown();
@@ -144,13 +154,14 @@
     if (!shownNow) st.focus = -1;
     wasOverlay = shownNow;
 
-    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-    let pad = null;
-    for (let i = 0; i < pads.length; i++) { if (pads[i] && pads[i].connected) { pad = pads[i]; break; } }
+    const pad = hasPad();
 
     if (!pad) {
       if (st.connected) { st.connected = false; st.focus = -1; document.querySelectorAll('.gp-focus').forEach((e) => e.classList.remove('gp-focus')); }
-      requestAnimationFrame(loop);
+      // 空闲：1 秒查一次，连接后立刻恢复 60fps
+      if (!idleTimer) {
+        idleTimer = setTimeout(() => { idleTimer = null; requestAnimationFrame(loop); }, IDLE_MS);
+      }
       return;
     }
 
@@ -177,7 +188,11 @@
     requestAnimationFrame(loop);
   }
 
-  if ('getGamepads' in navigator) requestAnimationFrame(loop);
+  if ('getGamepads' in navigator) {
+    // 手柄插拔事件：立即唤醒/休眠轮询，避免空转
+    window.addEventListener('gamepadconnected', () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } requestAnimationFrame(loop); });
+    requestAnimationFrame(loop);
+  }
 
   // 供自动化测试使用
   window.__gp = { setFocus, moveFocus, activate, back, state: st };

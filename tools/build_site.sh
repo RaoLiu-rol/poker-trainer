@@ -8,8 +8,8 @@ OUT="${CI_SITE_OUT:-$ROOT/dist}"
 rm -rf "$OUT"
 mkdir -p "$OUT/locale" "$OUT/icons"
 
-cp "$SRC/index.html" "$SRC/style.css" "$SRC/engine.js" "$SRC/app.js" "$SRC/i18n.js" "$OUT/"
-cp "$SRC/manifest.webmanifest" "$SRC/sw.js" "$SRC/privacy.html" "$OUT/"
+cp "$SRC/index.html" "$SRC/style.css" "$SRC/engine.js" "$SRC/app.js" "$SRC/i18n.js" "$SRC/build-info.js" "$SRC/gamepad.js" "$OUT/"
+cp "$SRC/manifest.webmanifest" "$SRC/sw.js" "$SRC/privacy.html" "$SRC/coach.js" "$SRC/coach-i18n.js" "$OUT/"
 cp "$SRC"/locale/*.js "$OUT/locale/"
 cp "$SRC"/icons/*.png "$OUT/icons/"
 

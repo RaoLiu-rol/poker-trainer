@@ -25,15 +25,17 @@ try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||local
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" href="icons/favicon-32.png" sizes="32x32">
-<link rel="stylesheet" href="style.css?v=20">
+<link rel="stylesheet" href="style.css?v=34">
 </head>
 <body>
 <div id="app">
   <header id="topbar">
+    <div class="brand"><span class="brandMark">♠</span><span class="brandTxt">TEXAS<small>HOLD'EM</small></span></div>
     <div class="statusChip">
       <button id="btnBlinds" class="chipBlindBtn" title="设置盲注">盲注 <b id="blindTxt">5/10</b></button>
       <span class="chipDot">·</span>
       <span id="potSlot"><span id="pot"></span></span>
+      <span id="sqChip" class="sqChip" hidden></span>
     </div>
     <div class="spacer"></div>
     <button id="btnMenu" class="ghost menuBtn" title="菜单" aria-label="菜单">☰</button>
@@ -53,11 +55,12 @@ try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||local
       <button class="menuItem" data-act="achv"><i>🏅</i><span>成就墙</span></button>
       <button class="menuItem" data-act="history"><i>🕘</i><span>历史</span></button>
       <button class="menuItem" data-act="equity"><i>📈</i><span>权益</span></button>
+      <button class="menuItem" data-act="mode"><i>🦑</i><span>游戏模式</span><em id="menuModeCur">标准德州</em></button>
       <button class="menuItem" data-act="rebuy"><i>➕</i><span id="menuRebuyLbl">买入 ＋1000</span></button>
-      <button class="menuItem" data-act="font"><i>🔠</i><span>字号</span><em id="menuFontCur">标准</em></button>
-      <div id="menuFontList" class="menuLangList" hidden></div>
-      <button class="menuItem" data-act="lang"><i>🌐</i><span>语言</span><em id="menuLangCur">简体中文</em></button>
-      <div id="menuLangList" class="menuLangList" hidden></div>
+      <div class="menuItemRow" id="menuFontRow"><i>🔠</i><span class="lbl">字号</span><em id="menuFontCur">标准</em></div>
+      <div class="fontPills" id="menuFontPills"></div>
+      <button class="menuItem" data-act="lang" id="menuLangRow"><i>🌐</i><span>语言</span><em id="menuLangCur">简体中文 ▾</em></button>
+      <div class="langPop" id="menuLangPop" hidden></div>
       <div class="menuCopy">© 2026 raollll · All rights reserved</div>
     </div>
   </header>
@@ -70,16 +73,17 @@ try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||local
   </div>
 
   <div id="controls">
-    <div class="ctlRow">
-      <div id="ctlMsg">轮到你行动</div>
-      <div id="raiseVal">—</div>
-    </div>
     <input type="range" id="slider" min="10" max="1000" step="5" value="60">
     <div class="ctlRow quick">
-      <button class="quick" data-frac="2.5" data-mode="bb">2.5BB</button>
       <button class="quick" data-frac="3" data-mode="bb">3BB</button>
       <button class="quick" data-frac="4" data-mode="bb">4BB</button>
+      <button class="quick" data-frac="5" data-mode="bb">5BB</button>
       <button class="quick" data-frac="max" data-mode="max">全下</button>
+    </div>
+    <!-- 状态行放在快捷尺度与主按钮之间：隔开两排按钮，避免误触 -->
+    <div class="ctlRow msgRow">
+      <div id="ctlMsg">轮到你行动</div>
+      <div id="raiseVal">—</div>
     </div>
     <div class="ctlRow actions">
       <button id="btnFold" class="actions danger">弃牌</button>
@@ -103,17 +107,19 @@ try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||local
   </div>
 </div>
 
-<script src="engine.js?v=20"></script>
-<script src="build-info.js?v=20"></script>
-<script src="i18n.js?v=20"></script>
-<script src="locale/en.js?v=20"></script>
-<script src="locale/ja.js?v=20"></script>
-<script src="locale/ko.js?v=20"></script>
-<script src="locale/es.js?v=20"></script>
-<script src="locale/pt.js?v=20"></script>
-<script src="locale/de.js?v=20"></script>
-<script src="locale/fr.js?v=20"></script>
-<script src="gamepad.js?v=20"></script>
-<script src="app.js?v=20"></script>
+<script src="engine.js?v=34"></script>
+<script src="build-info.js?v=34"></script>
+<script src="i18n.js?v=34"></script>
+<script src="locale/en.js?v=34"></script>
+<script src="locale/ja.js?v=34"></script>
+<script src="locale/ko.js?v=34"></script>
+<script src="locale/es.js?v=34"></script>
+<script src="locale/pt.js?v=34"></script>
+<script src="locale/de.js?v=34"></script>
+<script src="locale/fr.js?v=34"></script>
+<script src="gamepad.js?v=34"></script>
+<script src="app.js?v=34"></script>
+<script src="coach-i18n.js?v=2"></script>
+<script src="coach.js?v=2"></script>
 </body>
 </html>
