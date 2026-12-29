@@ -1,14 +1,14 @@
 /* sw.js — 离线缓存（PWA / Microsoft Store 打包用） */
-const CACHE = 'pokersim-v36';
+const CACHE = 'pokersim-v37';
 const ASSETS = [
   './',
   './index.html',
-  './style.css?v=36',
-  './engine.js?v=36',
-  './build-info.js?v=36',
-  './i18n.js?v=36',
-  './gamepad.js?v=36',
-  './app.js?v=36',
+  './style.css?v=37',
+  './engine.js?v=37',
+  './build-info.js?v=37',
+  './i18n.js?v=37',
+  './gamepad.js?v=37',
+  './app.js?v=37',
   './coach-i18n.js?v=2',
   './coach.js?v=2',
   './manifest.webmanifest',
