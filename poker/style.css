@@ -1784,9 +1784,6 @@ html.mode-squid #board::before{
    ============================================================ */
 
 /* 1) 独立窗口（Microsoft Store / Edge PWA）：右侧系统窗口按钮占位 */
-html.wco .ovMenuBtn{
-  right: calc(max(184px, 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)) + env(safe-area-inset-right, 0px) + 10px);
-}
 
 /* 2) 顶栏状态胶囊：弱化外框，标签弱、数值亮 */
 .statusChip{
@@ -1855,4 +1852,12 @@ html.light .logToggle:hover{ background:rgba(0,0,0,.06); }
 /* v37：菜单键移到左侧状态胶囊旁 */
 @media (min-width: 900px){
   #topbar .menuBtn{ margin-left:2px; }
+}
+
+/* v38：所有界面菜单键统一到左侧 */
+.ovMenuBtn{
+  left:10px; right:auto;
+}
+@media (min-width: 900px){
+  .ovMenuBtn{ left:20px; }
 }

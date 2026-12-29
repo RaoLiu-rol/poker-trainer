@@ -13,7 +13,7 @@
   const LS_AUTO = 'poker.autosave.v1';
   const LS_STATE = 'poker.state.v1';
   const LS_THEME = 'poker.theme.v1';
-  const APP_VER = 'v37 · 2026-12-29（菜单移至左侧 / 盲注胶囊 / 记录栏开关）';
+  const APP_VER = 'v38 · 2026-12-29（菜单统一左侧 / 盲注胶囊 / 记录栏开关）';
   // 任意字符串本地化（用于导出文件等非 DOM 文本）
   const TR = (s) => (window.I18N && I18N.tr ? I18N.tr(s) : s);
 
@@ -2009,15 +2009,10 @@
     function positionPanel(anchorEl) {
       const r = (anchorEl || btn).getBoundingClientRect();
       panel.style.top = Math.round(r.bottom + 6) + 'px';
-      if ((anchorEl || btn) === btn) {
-        // 顶栏菜单在左侧：面板与按钮左对齐，并夹在视口内
-        const w = panel.getBoundingClientRect().width || 262;
-        panel.style.left = Math.max(8, Math.min(Math.round(r.left), Math.round(window.innerWidth - w - 8))) + 'px';
-        panel.style.right = 'auto';
-      } else {
-        panel.style.right = Math.max(8, Math.round(window.innerWidth - r.right)) + 'px';
-        panel.style.left = 'auto';
-      }
+      // 所有界面的菜单键都在左侧：面板与按钮左对齐，并夹在视口内
+      const w = panel.getBoundingClientRect().width || 262;
+      panel.style.left = Math.max(8, Math.min(Math.round(r.left), Math.round(window.innerWidth - w - 8))) + 'px';
+      panel.style.right = 'auto';
     }
 
     function openMenu(anchorEl) {
