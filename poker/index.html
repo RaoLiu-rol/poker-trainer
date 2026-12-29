@@ -20,19 +20,23 @@
   } catch (e) {}
 })();
 </script>
+<script>
+/* 独立窗口（Microsoft Store / Edge PWA）：检测系统窗口按钮占用区域 */
+(function(){try{var o=navigator.windowControlsOverlay;if(!o)return;var f=function(){document.documentElement.classList.toggle('wco',!!o.visible);};f();if(o.addEventListener)o.addEventListener('geometrychange',f);}catch(e){}})();
+</script>
 <script>/* 语言不是中文时先隐藏正文，避免中文闪现 */
 try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||localStorage.getItem("poker.lang.v1")||"";if(_l&&_l!=="zh")document.documentElement.classList.add("i18n-pending");}catch(e){}</script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" href="icons/favicon-32.png" sizes="32x32">
-<link rel="stylesheet" href="style.css?v=34">
+<link rel="stylesheet" href="style.css?v=36">
 </head>
 <body>
 <div id="app">
   <header id="topbar">
     <div class="brand"><span class="brandMark">♠</span><span class="brandTxt">TEXAS<small>HOLD'EM</small></span></div>
     <div class="statusChip">
-      <button id="btnBlinds" class="chipBlindBtn" title="设置盲注">盲注 <b id="blindTxt">5/10</b></button>
+      <button id="btnBlinds" class="chipBlindBtn" title="设置盲注"><span class="chipKey">盲注</span> <b id="blindTxt">5/10</b></button>
       <span class="chipDot">·</span>
       <span id="potSlot"><span id="pot"></span></span>
       <span id="sqChip" class="sqChip" hidden></span>
@@ -93,7 +97,10 @@ try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||local
   </div>
 
   <div id="logPanel">
-    <div id="logTitle">📋 动作记录</div>
+    <div id="logTitle">
+      <span class="logTitleMain"><span class="logTitleIco">📋</span> <span class="logTitleTxt">动作记录</span></span>
+      <button id="logToggle" class="logToggle" type="button" title="收起动作记录" aria-label="收起动作记录" aria-expanded="true">‹</button>
+    </div>
     <div id="log"></div>
   </div>
 </div>
@@ -107,18 +114,18 @@ try{var _q=new URLSearchParams(location.search).get("lang")||"";var _l=_q||local
   </div>
 </div>
 
-<script src="engine.js?v=34"></script>
-<script src="build-info.js?v=34"></script>
-<script src="i18n.js?v=34"></script>
-<script src="locale/en.js?v=34"></script>
-<script src="locale/ja.js?v=34"></script>
-<script src="locale/ko.js?v=34"></script>
-<script src="locale/es.js?v=34"></script>
-<script src="locale/pt.js?v=34"></script>
-<script src="locale/de.js?v=34"></script>
-<script src="locale/fr.js?v=34"></script>
-<script src="gamepad.js?v=34"></script>
-<script src="app.js?v=34"></script>
+<script src="engine.js?v=36"></script>
+<script src="build-info.js?v=36"></script>
+<script src="i18n.js?v=36"></script>
+<script src="locale/en.js?v=36"></script>
+<script src="locale/ja.js?v=36"></script>
+<script src="locale/ko.js?v=36"></script>
+<script src="locale/es.js?v=36"></script>
+<script src="locale/pt.js?v=36"></script>
+<script src="locale/de.js?v=36"></script>
+<script src="locale/fr.js?v=36"></script>
+<script src="gamepad.js?v=36"></script>
+<script src="app.js?v=36"></script>
 <script src="coach-i18n.js?v=2"></script>
 <script src="coach.js?v=2"></script>
 </body>

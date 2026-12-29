@@ -30,6 +30,8 @@
     " 手": " mãos",
     "底池 ": "Pote ",
     "动作记录": "Registro de ações",
+    "收起动作记录": "Recolher registro de ações",
+    "展开动作记录": "Mostrar registro de ações",
     "权益": "Equidade",
     "历史": "Histórico",
     "成就墙": "Conquistas",

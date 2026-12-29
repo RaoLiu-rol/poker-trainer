@@ -26,6 +26,8 @@
     " 手": " ",
     "底池 ": "Pot ",
     "动作记录": "Action log",
+    "收起动作记录": "Collapse action log",
+    "展开动作记录": "Expand action log",
     "权益": "Equity",
     "历史": "History",
     "成就墙": "Achievements",

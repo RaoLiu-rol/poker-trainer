@@ -13,7 +13,7 @@
   const LS_AUTO = 'poker.autosave.v1';
   const LS_STATE = 'poker.state.v1';
   const LS_THEME = 'poker.theme.v1';
-  const APP_VER = 'v32.1 · 2026-11-21（修：矮窗口牌面挤压）';
+  const APP_VER = 'v36 · 2026-12-29（窗口避让 / 盲注胶囊 / 记录栏开关）';
   // 任意字符串本地化（用于导出文件等非 DOM 文本）
   const TR = (s) => (window.I18N && I18N.tr ? I18N.tr(s) : s);
 
@@ -955,9 +955,10 @@
     }
     $('#handNo').textContent = '第 ' + game.handNo + ' 手';
     const potEl = $('#pot');
-    const potTxt = '底池 ' + game.pot;
-    if (potEl.textContent !== potTxt) {
-      potEl.textContent = potTxt;
+    const potVal = String(game.pot);
+    if (potEl.getAttribute('data-pot') !== potVal) {
+      potEl.setAttribute('data-pot', potVal);
+      potEl.innerHTML = '<span class="chipKey">底池 </span><b>' + potVal + '</b>';
       // 底池变化时轻微放大一次，让「又加钱了」看得见
       potEl.classList.remove('pulse');
       void potEl.offsetWidth;
@@ -1906,6 +1907,31 @@
   $('#btnRebuy').addEventListener('click', () => { if (!game.busy) { game.rebuy(0); saveState(); } });
   $('#btnBlinds').addEventListener('click', openBlinds);
   $('#btnHistory').addEventListener('click', () => openHistory(null));
+
+  /* ---------- 左侧动作记录：可收起（记忆偏好） ---------- */
+  (function initLogToggle() {
+    const app = $('#app');
+    const btn = $('#logToggle');
+    if (!app || !btn) return;
+    const KEY = 'poker.logCollapsed.v1';
+    const tr = (x) => { try { return (window.I18N && I18N.tr) ? I18N.tr(x) : x; } catch (e) { return x; } };
+    function apply(collapsed) {
+      app.classList.toggle('log-collapsed', !!collapsed);
+      btn.textContent = collapsed ? '›' : '‹';
+      const label = tr(collapsed ? '展开动作记录' : '收起动作记录');
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('aria-expanded', String(!collapsed));
+    }
+    let collapsed = false;
+    try { collapsed = localStorage.getItem(KEY) === '1'; } catch (e) {}
+    apply(collapsed);
+    btn.addEventListener('click', () => {
+      collapsed = !collapsed;
+      apply(collapsed);
+      try { localStorage.setItem(KEY, collapsed ? '1' : '0'); } catch (e) {}
+    });
+  })();
 
   /* ---------- 字号开关：小 / 标准 / 大 / 特大 ---------- */
   const FS_KEY = 'poker.font.v1';

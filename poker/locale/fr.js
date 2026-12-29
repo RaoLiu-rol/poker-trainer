@@ -26,6 +26,8 @@
     " 手": " mains",
     "底池 ": "Pot ",
     "动作记录": "Journal des actions",
+    "收起动作记录": "Réduire le journal des actions",
+    "展开动作记录": "Afficher le journal des actions",
     "权益": "Équité",
     "历史": "Historique",
     "成就墙": "Succès",

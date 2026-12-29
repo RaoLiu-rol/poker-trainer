@@ -1779,3 +1779,78 @@ html.mode-squid #board::before{
   .seat .info{padding:calc(var(--seat-f)*.18) calc(var(--seat-f)*.55);}
 }
 
+/* ============================================================
+   v36（2026-12-29）：商店窗口避让 / 盲注胶囊弱化 / 动作记录可收起
+   ============================================================ */
+
+/* 1) 独立窗口（Microsoft Store / Edge PWA）：右侧系统窗口按钮占位 */
+html.wco #topbar{
+  padding-right: calc(max(184px, 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)) + env(safe-area-inset-right, 0px));
+}
+html.wco .ovMenuBtn{
+  right: calc(max(184px, 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)) + env(safe-area-inset-right, 0px) + 10px);
+}
+
+/* 2) 顶栏状态胶囊：弱化外框，标签弱、数值亮 */
+.statusChip{
+  gap:9px; padding:6px 12px; border-radius:10px;
+  background:rgba(255,255,255,.045);
+  border:1px solid rgba(255,255,255,.08);
+  box-shadow:none;
+  font-size:calc(var(--ui-f) * .94);
+  font-weight:500; color:var(--muted);
+}
+.statusChip .chipKey{color:var(--muted); font-weight:500; font-size:.9em; letter-spacing:.06em;}
+.statusChip .chipBlindBtn{
+  gap:6px; padding:2px 7px; margin:-2px -7px; border-radius:7px;
+  font-weight:500; color:var(--muted);
+  transition:background .15s ease;
+}
+.statusChip .chipBlindBtn:hover{ background:rgba(255,255,255,.08); }
+.statusChip .chipBlindBtn::after{ content:'▾'; font-size:.78em; color:var(--muted); opacity:.55; font-weight:400; }
+.statusChip .chipBlindBtn b{ color:var(--gold2); font-weight:700; text-shadow:none; font-variant-numeric:tabular-nums; }
+.statusChip #pot{ color:var(--gold2); font-weight:700; font-variant-numeric:tabular-nums; }
+.statusChip .chipDot{
+  width:1px; height:14px; font-size:0; opacity:1; background:rgba(255,255,255,.12);
+}
+html.light .statusChip{ background:rgba(0,0,0,.035); border-color:rgba(0,0,0,.08); }
+html.light .statusChip .chipKey{color:#6f7a70;}
+html.light .statusChip .chipBlindBtn{background:none;}
+html.light .statusChip .chipBlindBtn:hover{background:rgba(0,0,0,.05);}
+html.light .statusChip .chipBlindBtn b,
+html.light .statusChip #pot{ color:#6b4600; }
+html.light .statusChip .chipDot{ background:rgba(0,0,0,.12); }
+
+/* 3) 动作记录：标题栏开关 + 收起态 */
+#logTitle{
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+}
+#logTitle .logTitleMain{ min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.logToggle{
+  flex:none; width:26px; height:26px; padding:0; border-radius:7px;
+  display:grid; place-items:center;
+  background:transparent; border:1px solid transparent; color:var(--muted);
+  font-size:17px; line-height:1; font-weight:700;
+  transition:background .15s ease, color .15s ease;
+}
+.logToggle:hover{ background:rgba(255,255,255,.09); color:var(--text); }
+html.light .logToggle:hover{ background:rgba(0,0,0,.06); }
+#app.log-collapsed #log{ display:none; }
+#app.log-collapsed #logPanel{ overflow:hidden; width:auto; min-width:0; }
+
+@media (min-width:1020px){
+  #app.log-collapsed{ grid-template-columns:44px minmax(0,1fr); }
+  #app.log-collapsed #logTitle{
+    flex-direction:column; justify-content:flex-start; align-items:center;
+    height:100%; padding:9px 0; gap:10px; border-bottom:none;
+  }
+  #app.log-collapsed .logTitleMain{
+    white-space:normal; display:flex; flex-direction:column; align-items:center; gap:5px;
+  }
+  #app.log-collapsed .logTitleIco{ font-size:14px; }
+  #app.log-collapsed .logTitleTxt{
+    writing-mode:vertical-rl; text-orientation:mixed;
+    letter-spacing:.18em; font-size:calc(var(--ui-f) * .86); font-weight:600; color:var(--muted);
+  }
+  #app.log-collapsed .logToggle{ order:-1; margin-top:0; margin-bottom:2px; }
+}

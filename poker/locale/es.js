@@ -26,6 +26,8 @@
     " 手": " manos",
     "底池 ": "Bote ",
     "动作记录": "Registro de acciones",
+    "收起动作记录": "Contraer registro de acciones",
+    "展开动作记录": "Mostrar registro de acciones",
     "权益": "Equity",
     "历史": "Historial",
     "成就墙": "Logros",
